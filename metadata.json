@@ -1,6 +1,6 @@
 {
   "name": "Intercom NPS Pipeline",
-  "description": "Pipeline that fetches NPS data from Intercom with streaming processing and enhanced error handling. Calculates aggregated metrics and saves to BigQuery. Saves raw reviews to Google Sheets.",
+  "description": "Pipeline that exports NPS survey answers from Intercom (all published versions of the survey question), calculates NPS per month and survey language, and appends it to BigQuery. Optionally searches Intercom conversations for replies to NPS follow-up chats and writes reviews to Google Sheets.",
   "parameters": [
     {
       "name": "api_key",
@@ -12,7 +12,7 @@
     {
       "name": "target_table",
       "label": "BigQuery Target Table",
-      "helpText": "BigQuery table for NPS data in format project:dataset.table",
+      "helpText": "BigQuery table for NPS data in format project:dataset.table. Rows are appended: one row per month and survey language (country).",
       "paramType": "TEXT",
       "isOptional": false,
       "regexes": [
@@ -22,14 +22,14 @@
     {
       "name": "spreadsheet_id",
       "label": "Google Spreadsheet ID",
-      "helpText": "Google Spreadsheet ID for NPS reviews",
+      "helpText": "Google Spreadsheet ID for NPS reviews. Leave empty to skip Google Sheets (rehearsals, backfills).",
       "paramType": "TEXT",
-      "isOptional": false
+      "isOptional": true
     },
     {
       "name": "period_type",
       "label": "Period Type",
-      "helpText": "Collection period: 'monthly' or 'quarterly'",
+      "helpText": "Collection period: 'monthly' or 'quarterly'. Used when start_date/end_date are not set.",
       "paramType": "TEXT",
       "isOptional": true,
       "defaultValue": "monthly",
@@ -40,7 +40,7 @@
     {
       "name": "period_offset",
       "label": "Period Offset",
-      "helpText": "Periods back to collect (1 = previous period, 2 = two periods back)",
+      "helpText": "Periods back to collect (1 = previous period, 2 = two periods back). Used when start_date/end_date are not set.",
       "paramType": "TEXT",
       "isOptional": true,
       "defaultValue": "1",
@@ -51,7 +51,7 @@
     {
       "name": "start_date",
       "label": "Start Date",
-      "helpText": "Start date in YYYY-MM-DD format (overrides period settings)",
+      "helpText": "Start date in YYYY-MM-DD format (UTC). With end_date switches to date range mode: every whole month of [start_date, end_date) is reported, the range is fetched in export windows of up to 90 days. Overrides period_type and period_offset.",
       "paramType": "TEXT",
       "isOptional": true,
       "regexes": [
@@ -61,11 +61,22 @@
     {
       "name": "end_date",
       "label": "End Date",
-      "helpText": "End date in YYYY-MM-DD format (use with start_date)",
+      "helpText": "End date in YYYY-MM-DD format (UTC, exclusive). Use together with start_date. A month that the range cuts is not reported.",
       "paramType": "TEXT",
       "isOptional": true,
       "regexes": [
         "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+      ]
+    },
+    {
+      "name": "fetch_chat_reviews",
+      "label": "Fetch Chat Reviews",
+      "helpText": "'true' (default) also searches Intercom conversations for replies to NPS follow-up chats and adds them to the review sheet; 'false' processes surveys only (rehearsals, backfills).",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "defaultValue": "true",
+      "regexes": [
+        "^(true|false)$"
       ]
     },
     {
@@ -78,7 +89,7 @@
     {
       "name": "debug",
       "label": "Debug Mode",
-      "helpText": "Enable debug mode (process all data without period filtering)",
+      "helpText": "Enable debug mode (aggregate every period of the export, no period filter)",
       "paramType": "TEXT",
       "isOptional": true,
       "defaultValue": "false",
