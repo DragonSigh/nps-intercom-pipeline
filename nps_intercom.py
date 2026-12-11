@@ -10,7 +10,7 @@ import zipfile
 import re
 import os
 import json
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 
 import csv
 import math
@@ -25,6 +25,12 @@ from apache_beam.io.gcp.bigquery import WriteToBigQuery
 # Размер батча для Google Sheets
 BATCH_SIZE = 50
 MAX_RETRIES = 3
+
+# Intercom content data export: one job covers at most 90 days and a workspace may have two active jobs at a time.
+# https://developers.intercom.com/docs/references/rest-api/api.intercom.io/data-export/createdataexport
+EXPORT_WINDOW_DAYS = 90
+EXPORT_POLL_ATTEMPTS = 60   # status checks per export job
+EXPORT_POLL_SECONDS = 20    # seconds between status checks
 
 # NPS survey configuration (остается той же)
 NPS_SURVEYS = {
@@ -92,9 +98,251 @@ CHAT_CATEGORY_SCORE = {
 }
 
 
+def nps_question_columns(row, nps_question):
+    """Columns of an export row that hold the answer to the NPS question.
+
+    The survey has several published versions. In the Intercom export every version is a separate
+    column with the same question text, and Intercom tells them apart with suffixes like " (2)",
+    " (3)". Only one version keeps the exact name, so matching the exact name alone counts one
+    version out of six.
+
+    ``nps_question`` is one question text or a list of them; the exact name comes first, then the
+    suffixed versions.
+    """
+    questions = [nps_question] if isinstance(nps_question, str) else list(nps_question or [])
+    columns = []
+    for question in questions:
+        if not question:
+            continue
+        prefix = question + ' ('
+        columns += [c for c in row if c == question]
+        columns += sorted(c for c in row if c.startswith(prefix))
+    return columns
+
+
+def extract_score(row, nps_question=None):
+    """NPS score of an export row: an integer 0..10, or None.
+
+    The score is read only from the columns of the NPS question, in all of its versions. Rows of the
+    other export files (receipts, long-format answers with a generic ``response`` column, events)
+    have no such columns and never yield a score. A cell holds a number or "number - label"; only a
+    leading integer from 0 to 10 is an answer.
+    """
+    for col in nps_question_columns(row, nps_question):
+        val = row.get(col)
+        if val in (None, '', 'NaN') or isinstance(val, bool):
+            continue
+        if isinstance(val, float):
+            if val != val:  # NaN
+                continue
+            score = int(val)
+        elif isinstance(val, int):
+            score = val
+        elif isinstance(val, str):
+            m = re.match(r'\s*(\d+)', val)
+            if not m:
+                return None
+            score = int(m.group(1))
+        else:
+            continue
+        return score if 0 <= score <= 10 else None
+    return None
+
+
+def has_nps_question_columns(fieldnames):
+    """True for a CSV file of the export that carries NPS question columns (``answer_combined_*.csv``)."""
+    header = {name: '' for name in (fieldnames or [])}
+    return any(nps_question_columns(header, config['nps_question']) for config in NPS_SURVEYS.values())
+
+
+def rows_from_csv(raw):
+    """Rows of one CSV file of an Intercom export; an empty list for files without NPS question columns."""
+    reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
+    if reader.fieldnames is None or not has_nps_question_columns(reader.fieldnames):
+        return []
+    return list(reader)
+
+
+def rows_from_archive(content):
+    """Rows of an Intercom export archive (gzip, ZIP with CSV files, or a plain CSV) that can hold NPS answers.
+
+    The other files of the archive (receipts, events, long-format answers) are skipped by their header:
+    they cannot hold an NPS score, so no row of another file is ever counted, in any mode.
+    """
+    if content[:2] == b'\x1f\x8b':
+        with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
+            return rows_from_csv(gz.read())
+    if content[:2] == b'PK':
+        rows = []
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            for fname in zf.namelist():
+                if fname.endswith('.csv'):
+                    with zf.open(fname) as f:
+                        rows.extend(rows_from_csv(f.read()))
+        return rows
+    return rows_from_csv(content)
+
+
+def survey_answers(data):
+    """Survey answers of all configured languages from export rows.
+
+    A row counts once, for the language whose question it answers, and only when it holds an NPS score.
+    Its date is ``received_at``, the time the survey was sent; a row without it is skipped, since it
+    cannot be assigned to a month. Rows are deduplicated by ``receipt_id``: the windows of a long date
+    range and their boundaries can both carry the same answer.
+    """
+    answers, seen = [], set()
+    has_series = any('series_name' in row for row in data)
+    has_survey_name = any('survey_name' in row for row in data)
+    for lang_code, config in NPS_SURVEYS.items():
+        pattern = re.compile(config['survey_name_pattern'])
+        found = undated = 0
+        for row in data:
+            # Filter by series and survey name when the export carries these columns (current exports do not)
+            if has_series and row.get('series_name', '') != config['series_name']:
+                continue
+            if has_survey_name and not pattern.match(str(row.get('survey_name', ''))):
+                continue
+
+            score = extract_score(row, config.get('nps_question'))
+            if score is None:
+                continue
+
+            receipt_id = (row.get('receipt_id') or '').strip()
+            if receipt_id:
+                if receipt_id in seen:
+                    continue
+                seen.add(receipt_id)
+
+            received_at = parse_datetime(row.get('received_at'))
+            if received_at is None:
+                undated += 1
+                continue
+
+            found += 1
+            answers.append({
+                'user_uuid': str(row.get('user_id') or row.get('user_external_id') or row.get('contact_id') or ''),
+                'user_name': str(row.get('name') or row.get('user_name') or ''),
+                'user_email': str(row.get('email') or row.get('user_email') or ''),
+                'country': config['country_code'],
+                'date': received_at,
+                'score': score,
+                'review': None,
+                'source': 'survey',
+            })
+        logging.info(f"{lang_code}: {found} survey answers; rows without received_at skipped: {undated}")
+    return answers
+
+
+def group_by_country(answers):
+    """Answers grouped by country code — the element shape FetchIntercomData emits."""
+    groups = {}
+    for answer in answers:
+        groups.setdefault(answer['country'], []).append(answer)
+    return groups
+
+
+def period_key(dt, period_type='monthly'):
+    """Period label of a datetime: YYYY-MM, or YYYY-Qn for quarterly periods."""
+    if period_type == 'quarterly':
+        return f"{dt.year}-Q{(dt.month - 1) // 3 + 1}"
+    return dt.strftime('%Y-%m')
+
+
+def whole_months(start_date, end_date):
+    """Months (YYYY-MM) that the half-open date range [start_date, end_date) covers from first to last day."""
+    start = date.fromisoformat(start_date)
+    end = date.fromisoformat(end_date)
+    months, first = [], start.replace(day=1)
+    while first < end:
+        last = (first.replace(day=28) + timedelta(days=4)).replace(day=1)  # first day of the next month
+        if first >= start and last <= end:
+            months.append(first.strftime('%Y-%m'))
+        first = last
+    return months
+
+
+def split_into_windows(start_date, end_date, max_days=EXPORT_WINDOW_DAYS):
+    """Split the half-open date range [start_date, end_date) into consecutive export windows.
+
+    Intercom exports at most 90 days per job. The windows tile the range without gaps; a range that
+    fits one job is returned as a single window. Dates are YYYY-MM-DD strings.
+    """
+    start = date.fromisoformat(start_date)
+    end = date.fromisoformat(end_date)
+    if end <= start:
+        raise ValueError(f"end_date must be after start_date, got {start_date} .. {end_date}")
+    windows, current = [], start
+    while current < end:
+        window_end = min(current + timedelta(days=max_days), end)
+        windows.append((current.isoformat(), window_end.isoformat()))
+        current = window_end
+    return windows
+
+
+def nps_rows(results, period_type='monthly', run_period=None, months=None):
+    """NPS rows (month, country, total, promoters, neutral, detractors) from survey answers.
+
+    Only survey answers with a score and a date count. ``run_period`` keeps one period (the regular
+    monthly job), ``months`` keeps the given months (a date-range job); without either every period
+    of the data is kept (debug mode).
+    """
+    scores = {}
+    for result in results:
+        if result.get('source', 'survey') == 'chat':
+            continue
+        date_obj, score = result.get('date'), result.get('score')
+        if date_obj is None or score is None:
+            continue
+        if months is not None and date_obj.strftime('%Y-%m') not in months:
+            continue
+        period = period_key(date_obj, period_type)
+        if run_period and period != run_period:
+            continue
+        scores.setdefault((period, result.get('country', '')), []).append(score)
+
+    rows = []
+    for (period, country), values in sorted(scores.items()):
+        promoters = sum(1 for s in values if s >= 9)
+        detractors = sum(1 for s in values if s <= 6)
+        rows.append({
+            'month': period,
+            'country': country,
+            'total': len(values),
+            'promoters': promoters,
+            'neutral': len(values) - promoters - detractors,
+            'detractors': detractors,
+        })
+    return rows
+
+
+def format_reviews(results):
+    """Rows for the review sheet: answers and chat replies that have a score or a text."""
+    reviews = []
+    for result in results:
+        date_obj = result.get('date')
+        score = result.get('score')
+        if date_obj is None or not (result.get('review') or score is not None):
+            continue
+        year = date_obj.year
+        quarter = (date_obj.month - 1) // 3 + 1
+        reviews.append(beam.Row(
+            user_uuid=str(result.get('user_uuid', '')),
+            user_name=str(result.get('user_name', '')),
+            user_email=str(result.get('user_email', '')),
+            country=result.get('country', ''),
+            date=date_obj.strftime('%Y-%m-%d'),
+            quarter=f"{year} Q{quarter}",
+            score=int(score) if score is not None else 0,
+            review=str(result.get('review', '')),
+            category=str(result.get('category', ''))
+        ))
+    return reviews
+
+
 def date_to_unix(date_str):
-    """Converts a YYYY-MM-DD date string to Unix timestamp."""
-    dt = datetime.strptime(date_str, "%Y-%m-%d")
+    """Converts a YYYY-MM-DD date string (a UTC day start) to Unix timestamp."""
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     return int(dt.timestamp())
 
 
@@ -149,13 +397,16 @@ def parse_datetime(value):
         * Unix epoch seconds or milliseconds (int / float)
         * ISO-8601 strings with or without fractional seconds / trailing "Z"
 
-    Returns a ``datetime`` instance or ``None`` if parsing fails.
+    Returns a naive ``datetime`` in UTC or ``None`` if parsing fails.
     """
     # --- Missing values -----------------------------------------------------
     if value is None:
         return None
     if isinstance(value, float) and math.isnan(value):
         return None
+
+    def _utc(dt):
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
     # --- Numeric epoch ------------------------------------------------------
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -164,7 +415,7 @@ def parse_datetime(value):
         if ts > 1e12:
             ts /= 1000.0
         try:
-            return datetime.fromtimestamp(ts)
+            return _utc(datetime.fromtimestamp(ts, tz=timezone.utc))
         except Exception:
             pass
 
@@ -176,7 +427,7 @@ def parse_datetime(value):
 
         # Fast path using stdlib (Python ≥3.11)
         try:
-            return datetime.fromisoformat(value.rstrip("Z"))
+            return _utc(datetime.fromisoformat(value.rstrip("Z")))
         except Exception:
             pass
 
@@ -194,9 +445,17 @@ def parse_datetime(value):
     return None
 
 
+class IntercomExportError(RuntimeError):
+    """Intercom content data export failed. The pipeline stops instead of writing an incomplete month."""
+
+
+class IntercomRateLimitError(IntercomExportError):
+    """Intercom refused an export job because of its limit on active export jobs (HTTP 429/420)."""
+
+
 class IntercomService:
     """Service wrapper for Intercom API interactions with improved error handling."""
-    
+
     def __init__(self, api_key):
         self.api_key = api_key
         self.headers = {
@@ -207,59 +466,78 @@ class IntercomService:
         }
         self.base_url = "https://api.intercom.io"
 
-    def _make_request_with_retry(self, method, url, **kwargs):
-        """Makes HTTP request with retry logic."""
+    def _make_request_with_retry(self, method, url, retry_rate_limit=True, **kwargs):
+        """Makes HTTP request with retry logic; returns the response, even when it is not a 2xx.
+
+        Network errors are retried with backoff. A 429 is waited out (Retry-After) up to MAX_RETRIES
+        times, unless retry_rate_limit is False: a request that adds to the limit is not repeated.
+        """
+        response = None
         for attempt in range(MAX_RETRIES):
             try:
                 response = requests.request(method, url, timeout=120, **kwargs)
-                if response.status_code == 429:  # Rate limit
-                    wait_time = int(response.headers.get('Retry-After', 60))
-                    logging.warning(f"Rate limited, waiting {wait_time} seconds")
-                    time.sleep(wait_time)
-                    continue
-                return response
             except requests.exceptions.RequestException as e:
                 logging.warning(f"Request attempt {attempt + 1} failed: {e}")
                 if attempt == MAX_RETRIES - 1:
                     raise
                 time.sleep(2 ** attempt)
+                continue
+
+            if response.status_code in (429, 420) and not retry_rate_limit:
+                raise IntercomRateLimitError(
+                    f"Intercom rate limit (HTTP {response.status_code}) on {method} {url}: stopping without retries"
+                )
+            if response.status_code == 429:  # Rate limit
+                try:
+                    wait_time = int(response.headers.get('Retry-After', 60))
+                except ValueError:
+                    wait_time = 60
+                logging.warning(f"Rate limited, waiting {wait_time} seconds")
+                time.sleep(wait_time)
+                continue
+            return response
+        return response
 
     def create_export_job(self, start_date, end_date):
-        """Creates an export job with retry logic."""
+        """Creates an export job for [start_date, end_date]; a rate limit stops the pipeline at once."""
         endpoint = f"{self.base_url}/export/content/data"
         payload = {
             "created_at_after": date_to_unix(start_date),
             "created_at_before": date_to_unix(end_date)
         }
-        
-        response = self._make_request_with_retry('POST', endpoint, headers=self.headers, json=payload)
-        
-        if response.status_code == 200:
+
+        response = self._make_request_with_retry(
+            'POST', endpoint, retry_rate_limit=False, headers=self.headers, json=payload
+        )
+
+        if response.status_code in (200, 201):
             result = response.json()
             if 'job_identifier' in result:
                 return result['job_identifier']
-            logging.error("No 'job_identifier' found in the response.")
-        else:
-            logging.error(f"HTTP error {response.status_code}: {response.text}")
-        return None
+            raise IntercomExportError("No 'job_identifier' found in the Intercom export response")
+        raise IntercomExportError(
+            f"Cannot create Intercom export job for {start_date}..{end_date}: "
+            f"HTTP {response.status_code} {response.text[:300]}"
+        )
 
     def check_export_status(self, job_id):
-        """Checks the status of an export job with retry."""
+        """Checks the status of an export job."""
         endpoint = f"{self.base_url}/export/content/data/{job_id}"
         response = self._make_request_with_retry('GET', endpoint, headers=self.headers)
-        
+
         if response.status_code == 200:
             return response.json()
-        else:
-            logging.error(f"Error while checking job status: {response.status_code}")
-            return None
+        raise IntercomExportError(
+            f"Error while checking export job {job_id}: HTTP {response.status_code} {response.text[:300]}"
+        )
 
     def download_export_results(self, download_url):
-        """Download Intercom export and return a list[dict] of rows parsed from CSV.
+        """Download Intercom export and return the rows that can hold NPS answers.
 
         Supports GZIP-compressed CSV, ZIP archives with one or more CSVs and
         plain CSV payloads. Uses only the Python standard library, avoiding
-        pandas to stay compatible with Apache Beam environments.
+        pandas to stay compatible with Apache Beam environments. Only the CSV
+        files with NPS question columns are kept (see rows_from_archive).
         """
         download_headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -268,58 +546,23 @@ class IntercomService:
 
         response = self._make_request_with_retry('GET', download_url, headers=download_headers)
         if response.status_code != 200:
-            logging.error(f"Error while downloading results: {response.status_code}")
-            return None
-
-        content = response.content
-
-        def _rows_from_csv(raw: bytes):
-            text_stream = io.StringIO(raw.decode('utf-8', errors='replace'))
-            return list(csv.DictReader(text_stream))
+            raise IntercomExportError(f"Error while downloading Intercom export: HTTP {response.status_code}")
 
         try:
-            # GZIP (.gz)
-            if content[:2] == b'\x1f\x8b':
-                with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
-                    return _rows_from_csv(gz.read())
-
-            # ZIP (.zip)
-            if content[:2] == b'PK':
-                rows = []
-                with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                    for fname in zf.namelist():
-                        if fname.endswith('.csv'):
-                            with zf.open(fname) as f:
-                                rows.extend(_rows_from_csv(f.read()))
-                if not rows:
-                    logging.error("No CSV files found inside the ZIP archive.")
-                    return None
-                return rows
-
-            # Plain CSV
-            return _rows_from_csv(content)
+            return rows_from_archive(response.content)
         except Exception as e:
-            logging.error(f"Error processing file content: {e}")
-            return None
+            raise IntercomExportError(f"Error processing Intercom export file: {e}") from e
 
-    def get_nps_data(self, start_date, end_date):
-        """Fetches NPS data from Intercom - SINGLE REQUEST FOR ALL DATA."""
-        logging.info(f"Creating export job for data from {start_date} to {end_date}...")
+    def export_window(self, window_start, window_end):
+        """Rows of one export job for [window_start, window_end]; a window without data gives an empty list."""
+        logging.info(f"Creating export job for data from {window_start} to {window_end}...")
 
-        job_id = self.create_export_job(start_date, end_date)
-        if not job_id:
-            logging.error("Failed to create export job.")
-            return None
-
+        job_id = self.create_export_job(window_start, window_end)
         logging.info(f"Export job created. ID: {job_id}")
 
         # Wait for job completion
-        max_attempts = 60
-        for attempt in range(max_attempts):
+        for attempt in range(EXPORT_POLL_ATTEMPTS):
             status_info = self.check_export_status(job_id)
-            if not status_info:
-                logging.error("Export job not found or was deleted")
-                return None
 
             state = status_info.get('status', 'unknown')
             logging.info(f"Status: {state.upper()}")
@@ -327,27 +570,38 @@ class IntercomService:
             if state == 'completed':
                 download_url = status_info.get('download_url')
                 if not download_url:
-                    logging.error("Error: 'download_url' is missing in the response")
-                    return None
+                    raise IntercomExportError("Error: 'download_url' is missing in the export job response")
 
                 logging.info("Downloading and processing data...")
                 rows = self.download_export_results(download_url)
-                
-                if rows is not None:
-                    logging.info(f"Loaded {len(rows)} rows")
-                    return rows
-                else:
-                    logging.error("Failed to load data")
-                    return None
-            
-            elif state in ('failed', 'no_data'):
-                logging.error(f"Export failed: {status_info.get('message', 'unspecified')}")
-                return None
-            
-            time.sleep(20)
-        
-        logging.error(f"Exceeded maximum attempts ({max_attempts}) to check export status")
-        return None
+                logging.info(f"Loaded {len(rows)} rows with NPS question columns")
+                return rows
+
+            if state == 'no_data':
+                logging.warning(f"Export job {job_id}: no data for {window_start} .. {window_end}")
+                return []
+
+            if state in ('failed', 'canceled'):
+                raise IntercomExportError(f"Export job {job_id} {state}: {status_info.get('message', 'unspecified')}")
+
+            time.sleep(EXPORT_POLL_SECONDS)
+
+        raise IntercomExportError(
+            f"Export job {job_id} did not complete within {EXPORT_POLL_ATTEMPTS * EXPORT_POLL_SECONDS} seconds"
+        )
+
+    def get_nps_data(self, start_date, end_date):
+        """Rows of the Intercom content data export for the half-open range [start_date, end_date).
+
+        One export job covers at most 90 days, so a longer range is fetched window by window — one
+        job at a time — and the rows are merged.
+        """
+        rows = []
+        windows = split_into_windows(start_date, end_date)
+        for number, (window_start, window_end) in enumerate(windows, 1):
+            logging.info(f"Export window {number}/{len(windows)}: {window_start} .. {window_end}")
+            rows.extend(self.export_window(window_start, window_end))
+        return rows
 
     def get_nps_chat_reviews(self, start_date, end_date):
         """Fetches user replies to NPS follow-up chats for the given period.
@@ -498,123 +752,32 @@ class IntercomService:
 
 
 class FetchIntercomData(beam.DoFn):
-    """DoFn that fetches raw Intercom data - ORIGINAL LOGIC WITH IMPROVEMENTS."""
-    
+    """DoFn that fetches the Intercom export and emits survey answers grouped by country.
+
+    Only rows with an NPS score reach the output (survey_answers); rows of the other export files are
+    dropped when the archive is read.
+    """
+
     def __init__(self, api_key, start_date, end_date):
         self.api_key = api_key
         self.start_date = start_date
         self.end_date = end_date
-        
+
     def process(self, _):
         intercom_service = IntercomService(self.api_key)
         data = intercom_service.get_nps_data(self.start_date, self.end_date)
-        
+
         if not data:
-            logging.warning("Failed to retrieve data from Intercom or dataset is empty")
+            logging.warning("The Intercom export has no rows with NPS question columns")
             return
 
-        logging.info(f"Loaded columns: {list(data[0].keys()) if isinstance(data, list) else 'unknown'}")
+        logging.info(f"Loaded {len(data)} rows with NPS question columns")
 
-        # Process data for each language configuration
-        for lang_code, config in NPS_SURVEYS.items():
-            logging.info(f"Processing data for language: {lang_code}")
-
-            # Filter by series name if present
-            if any('series_name' in row for row in data):
-                series_data = [r for r in data if r.get('series_name', '') == config['series_name']]
-            else:
-                series_data = data
-
-            if not series_data:
-                logging.warning(f"No data found for series: {config['series_name']}")
-                continue
-
-            # Filter by survey name regex if present
-            pattern = re.compile(config['survey_name_pattern'])
-            if any('survey_name' in row for row in series_data):
-                nps_surveys = [r for r in series_data if pattern.match(str(r.get('survey_name', '')))]
-            else:
-                nps_surveys = series_data
-
-            if not nps_surveys:
-                logging.warning(f"No NPS surveys found for pattern: {config['survey_name_pattern']}")
-                continue
-
-            logging.info(f"Found {len(nps_surveys)} NPS survey responses for {lang_code}")
-
-            results = []
-            for row in nps_surveys:
-                # Extract score ------------------------------------------------
-                score = None
-                # Possible columns containing the numeric NPS score
-                score_columns = ['answer', 'rating', 'score', 'response']
-                # Add the exact survey question column defined in config (if any)
-                if config.get('nps_question'):
-                    score_columns.append(config['nps_question'])
-
-                for col in score_columns:
-                    val = row.get(col)
-                    if val in (None, '', 'NaN'):
-                        continue
-                    if isinstance(val, str):
-                        val_str = val.strip()
-                        if val_str.isdigit():
-                            score = int(val_str)
-                        else:
-                            m = re.search(r'\d+', val_str)
-                            if m:
-                                score = int(m.group())
-                    elif isinstance(val, (int, float)):
-                        score = int(val)
-                    if score is not None:
-                        break
-
-                # Extract feedback ------------------------------------------
-                feedback = None
-                for col in ['body', 'message', 'feedback', 'comment', 'follow_up']:
-                    val = row.get(col)
-                    if isinstance(val, str) and val.strip():
-                        feedback = val.strip()
-                        break
-
-                # User info ---------------------------------------------------
-                user_id = row.get('user_id') or row.get('user_external_id') or row.get('contact_id')
-                user_name = row.get('name') or row.get('user_name', '')
-                user_email = row.get('email') or row.get('user_email', '')
-
-                # Datetime ----------------------------------------------------
-                # Try multiple timestamp columns – Intercom export uses "received_at" for message receipts
-                raw_created_at = (
-                    row.get('created_at')
-                    or row.get('received_at')
-                    or row.get('updated_at')
-                    or row.get('submitted_at')
-                )
-                created_dt = parse_datetime(raw_created_at)
-                if created_dt is None and raw_created_at is not None:
-                    logging.warning(f"Could not parse date '{raw_created_at}' – falling back to current time")
-                created_at = created_dt or datetime.now()
-
-                # Compose result ---------------------------------------------
-                if score is not None or (feedback and feedback.strip()):
-                    results.append({
-                        'user_uuid': str(user_id or ''),
-                        'user_name': str(user_name or ''),
-                        'user_email': str(user_email or ''),
-                        'country': config['country_code'],
-                        'date': created_at,
-                        'score': score,
-                        'review': feedback,
-                        'source': 'survey'
-                    })
-
-            logging.info(f"Processed {len(results)} records for {lang_code}")
-
-            if results:
-                yield {
-                    'region': config['country_code'],
-                    'results': results
-                }
+        for country_code, results in group_by_country(survey_answers(data)).items():
+            yield {
+                'region': country_code,
+                'results': results
+            }
 
 
 class FetchNPSChatReviews(beam.DoFn):
@@ -649,96 +812,33 @@ class FetchNPSChatReviews(beam.DoFn):
 
 
 class CalculateNPS(beam.DoFn):
-    """DoFn that calculates the NPS metric and formats reviews - ORIGINAL LOGIC."""
-    
-    def __init__(self, period_type='monthly', run_period=None):
+    """DoFn that calculates the NPS metric and formats reviews.
+
+    The period is taken from the answer date (``received_at``). ``run_period`` keeps one period for
+    the regular monthly job, ``months`` keeps the whole months of a date-range job; without either
+    every period of the data is aggregated (debug mode).
+    """
+
+    def __init__(self, period_type='monthly', run_period=None, months=None):
         self.period_type = period_type
         self.run_period = run_period
-        
+        self.months = sorted(months) if months is not None else None
+
     def process(self, element):
         region = element['region']
         results = element['results']
-        
+
         if not results:
             logging.warning(f"No data to process for region {region}")
             return
-        
+
         logging.info(f"Received {len(results)} results to process for region {region}")
-        
-        # Group data by period for NPS calculation
-        period_data = {}
-        reviews = []
-        
-        for result in results:
-            date_obj = result.get('date')
-            score = result.get('score')
-            
-            # Determine period string for NPS grouping
-            if self.period_type == 'monthly':
-                period_str = date_obj.strftime('%Y-%m')
-            elif self.period_type == 'quarterly':
-                quarter = (date_obj.month - 1) // 3 + 1
-                period_str = f"{date_obj.year}-Q{quarter}"
-            else:
-                period_str = date_obj.strftime('%Y-%m')
-            
-            # Filter by specific period if provided
-            if self.run_period and period_str != self.run_period:
-                logging.debug(f"Skipping data for period {period_str}, expected: {self.run_period}")
-                continue
-            
-            # Add data for NPS calculation (only for *survey*-sourced scores to avoid
-            # inflating metrics with chat replies that have representative scores).
-            if score is not None and result.get('source', 'survey') != 'chat':
-                if period_str not in period_data:
-                    period_data[period_str] = {
-                        'scores': [],
-                        'country': result.get('country')
-                    }
-                period_data[period_str]['scores'].append(score)
-            
-            # Add review (even if text is empty, but there is a score)
-            if result.get('review') or score is not None:
-                year = date_obj.year
-                quarter = (date_obj.month - 1) // 3 + 1
-                quarter_str = f"{year} Q{quarter}"
-                
-                review_data = beam.Row(
-                    user_uuid=str(result.get('user_uuid', '')),
-                    user_name=str(result.get('user_name', '')),
-                    user_email=str(result.get('user_email', '')),
-                    country=result.get('country', ''),
-                    date=date_obj.strftime('%Y-%m-%d'),
-                    quarter=quarter_str,
-                    score=int(score) if score is not None else 0,
-                    review=str(result.get('review', '')),
-                    category=str(result.get('category', ''))
-                )
-                reviews.append(review_data)
-        
-        # Calculate NPS for each period
-        nps_results = []
-        for period, data in period_data.items():
-            scores = data['scores']
-            country = data['country']
-            
-            if not scores:
-                continue
-                
-            promoters = sum(1 for s in scores if s >= 9)
-            detractors = sum(1 for s in scores if s <= 6)
-            total = len(scores)
-            neutral = total - promoters - detractors
-            
-            nps_results.append(beam.Row(
-                month=period,
-                country=country,
-                total=total,
-                promoters=promoters,
-                neutral=neutral,
-                detractors=detractors
-            ))
-        
+
+        nps_results = [
+            beam.Row(**row) for row in nps_rows(results, self.period_type, self.run_period, self.months)
+        ]
+        reviews = format_reviews(results)
+
         logging.info(f"Calculated NPS for {len(nps_results)} periods in region {region}")
         logging.info(f"Found {len(reviews)} reviews in region {region}")
 
@@ -938,59 +1038,95 @@ class WriteReviewsToSheets(beam.DoFn):
             yield {'status': 'error', 'error': error_message}
 
 
+def period_selection(start_date, end_date, date_range, debug_mode, period_type='monthly'):
+    """Period settings of a run: (run_period, months) for CalculateNPS.
+
+    * Regular job (no date range): ``run_period`` is the period of start_date, the export covers
+      start_date..end_date — one period back by default.
+    * Date range (start_date and end_date are given): ``months`` lists every whole month of
+      [start_date, end_date). A month that the range cuts is not reported, so a range never writes
+      a partial month next to the full one of the monthly job.
+    * Debug: no period filter at all — every period of the export is aggregated.
+    """
+    if debug_mode:
+        return None, None
+    if date_range:
+        months = whole_months(start_date, end_date)
+        if not months:
+            raise ValueError(
+                f"The date range {start_date}..{end_date} does not cover a whole month; "
+                "nothing would be reported. Set the dates to month starts."
+            )
+        return None, months
+    return period_key(datetime.strptime(start_date, "%Y-%m-%d"), period_type), None
+
+
 def run(argv=None):
     """Entry point for the NPS Dataflow pipeline."""
-    
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--api_key', required=True, help='Intercom API key')
     parser.add_argument('--target_table', required=True, help='BigQuery table for NPS data (project:dataset.table)')
-    parser.add_argument('--spreadsheet_id', required=True, help='Google Spreadsheet ID for reviews')
-    
-    parser.add_argument('--period_type', default='monthly', choices=['monthly', 'quarterly'], 
-                       help='Collection period type: monthly or quarterly')
-    parser.add_argument('--period_offset', type=int, default=1, 
-                       help='How many periods back to collect (1 = previous period)')
-    
+    parser.add_argument('--spreadsheet_id', default='',
+                        help='Google Spreadsheet ID for reviews; leave empty to skip Google Sheets')
+
+    parser.add_argument('--period_type', default='monthly', choices=['monthly', 'quarterly'],
+                        help='Collection period type: monthly or quarterly')
+    parser.add_argument('--period_offset', type=int, default=1,
+                        help='How many periods back to collect (1 = previous period)')
+
+    parser.add_argument('--fetch_chat_reviews', default='true', choices=['true', 'false'],
+                        help="Search Intercom conversations for replies to NPS follow-up chats "
+                             "(they go to the review sheet); 'false' = surveys only")
+
     parser.add_argument('--credentials_path', help='Path to service account credentials file for Google Sheets')
-    
-    parser.add_argument('--debug', type=str, default='false', choices=['true', 'false'], 
-                       help='Enable debug mode (no period filtering)')
-    
-    parser.add_argument('--start_date', help='Override start date in format YYYY-MM-DD')
-    parser.add_argument('--end_date', help='Override end date in format YYYY-MM-DD')
-    
+
+    parser.add_argument('--debug', type=str, default='false', choices=['true', 'false'],
+                        help='Enable debug mode (aggregate every period of the export, no period filter)')
+
+    parser.add_argument('--start_date',
+                        help='Start date in format YYYY-MM-DD (UTC). With --end_date: date range mode, '
+                             'every whole month of the range is reported')
+    parser.add_argument('--end_date',
+                        help='End date in format YYYY-MM-DD (UTC, exclusive); use together with --start_date')
+
     known_args, pipeline_args = parser.parse_known_args(argv)
     pipeline_options = PipelineOptions(pipeline_args)
     pipeline_options.view_as(SetupOptions).save_main_session = True
-    
-    debug_mode = known_args.debug.lower() == 'true'
-    
-    if known_args.start_date and known_args.end_date:
-        start_date = known_args.start_date
-        end_date = known_args.end_date
-        logging.info(f"Using provided dates: from {start_date} to {end_date}")
+
+    debug_mode = known_args.debug == 'true'
+    fetch_chat_reviews = known_args.fetch_chat_reviews == 'true'
+    date_range = known_args.start_date is not None or known_args.end_date is not None
+    if date_range and not (known_args.start_date and known_args.end_date):
+        parser.error('--start_date and --end_date must be given together')
+
+    if date_range:
+        start_date, end_date = known_args.start_date, known_args.end_date
+        for value in (start_date, end_date):
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError:
+                parser.error(f'Dates must be in YYYY-MM-DD format, got {value!r}')
     else:
         start_date, end_date = calculate_period_dates(
-            known_args.period_type, 
+            known_args.period_type,
             known_args.period_offset
         )
-    
-    run_period = None
-    if not debug_mode:
-        start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-        if known_args.period_type == 'monthly':
-            run_period = start_dt.strftime('%Y-%m')
-        elif known_args.period_type == 'quarterly':
-            quarter = (start_dt.month - 1) // 3 + 1
-            run_period = f"{start_dt.year}-Q{quarter}"
-    
-    logging.info(f"Starting NPS pipeline for period: {run_period or 'debug mode'}")
+
+    run_period, months = period_selection(
+        start_date, end_date, date_range, debug_mode, known_args.period_type
+    )
+
+    logging.info(
+        f"Starting NPS pipeline: {'date range' if date_range else known_args.period_type + ' job'} "
+        f"{start_date}..{end_date}, period {run_period or ('months ' + ', '.join(months) if months else 'debug mode')}"
+    )
 
     with beam.Pipeline(options=pipeline_options) as p:
         # Create a dummy input element to kick off the pipeline
         dummy_input = p | "Create Dummy Input" >> beam.Create([None])
-        
-        # Fetch survey data from Intercom (export) ---------------------------------
+
+        # Fetch survey answers from the Intercom export ----------------------------
         intercom_data = dummy_input | "Fetch Survey Data" >> beam.ParDo(
             FetchIntercomData(
                 known_args.api_key,
@@ -999,36 +1135,41 @@ def run(argv=None):
             )
         )
 
-        # Fetch NPS follow-up chat replies -----------------------------------------
-        chat_data = dummy_input | "Fetch Chat Reviews" >> beam.ParDo(
-            FetchNPSChatReviews(
-                known_args.api_key,
-                start_date,
-                end_date
-            )
-        )
+        # Fetch NPS follow-up chat replies (optional) ------------------------------
+        sources = [intercom_data]
+        if fetch_chat_reviews:
+            sources.append(dummy_input | "Fetch Chat Reviews" >> beam.ParDo(
+                FetchNPSChatReviews(
+                    known_args.api_key,
+                    start_date,
+                    end_date
+                )
+            ))
+        else:
+            logging.info("Chat review search is off (fetch_chat_reviews=false)")
 
         # Combine survey and chat data for downstream processing
-        combined_data = (intercom_data, chat_data) | "Merge Survey & Chat" >> beam.Flatten()
+        combined_data = sources | "Merge Survey & Chat" >> beam.Flatten()
 
         # Calculate NPS (survey only) and format reviews (both) --------------------
         nps_and_reviews = combined_data | "Calculate NPS" >> beam.ParDo(
             CalculateNPS(
                 period_type=known_args.period_type,
-                run_period=run_period
+                run_period=run_period,
+                months=months
             )
         )
-        
+
         # Split NPS aggregates and review rows
         nps_data, reviews_data = nps_and_reviews | "Split NPS and Reviews" >> beam.Partition(
             lambda elem, _: 0 if elem[0] == 'nps' else 1, 2
         )
-        
+
         # Format NPS data for BigQuery
         nps_for_bq = nps_data | "Format NPS for BigQuery" >> beam.Map(
             lambda elem: elem[1]._asdict() if hasattr(elem[1], '_asdict') else elem[1]
         )
-        
+
         # Write NPS data to BigQuery
         nps_for_bq | "Write NPS to BigQuery" >> WriteToBigQuery(
             known_args.target_table,
@@ -1036,22 +1177,26 @@ def run(argv=None):
             write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND,
             create_disposition=beam.io.BigQueryDisposition.CREATE_IF_NEEDED
         )
-        
+
+        if not known_args.spreadsheet_id:
+            logging.info("Google Sheets write is off (spreadsheet_id is empty)")
+            return
+
         # Format reviews for Google Sheets
         reviews_for_sheets = reviews_data | "Format Reviews for Sheets" >> beam.Map(lambda x: x[1])
-        
+
         # Collect all reviews into a single list
         reviews_as_list = reviews_for_sheets | "Collect Reviews" >> beam.combiners.ToList()
-        
+
         # Write reviews to Google Sheets
         sheets_result = dummy_input | "Write Reviews to Sheets" >> beam.ParDo(
             WriteReviewsToSheets(
-                known_args.spreadsheet_id, 
+                known_args.spreadsheet_id,
                 known_args.credentials_path
             ),
             reviews_as_list=beam.pvalue.AsSingleton(reviews_as_list)
         )
-        
+
         # Log the outcome
         sheets_result | "Log Sheets Result" >> beam.Map(
             lambda result: logging.info(f"Sheets write result: {result}")
