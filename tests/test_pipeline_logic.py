@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from nps_intercom import CalculateNPS, NPS_SURVEYS, group_by_country, nps_rows, survey_answers  # noqa: E402
+from nps_intercom import CalculateNPS, NPS_SURVEYS, format_reviews, group_by_country, nps_rows, survey_answers  # noqa: E402
 
 from test_survey_answers import row  # noqa: E402
 
@@ -16,9 +16,8 @@ def run_logic(rows, period_type='monthly', run_period=None, months=None):
     """То же, что делает граф в run(): FetchIntercomData (без Intercom) → CalculateNPS → строки BigQuery."""
     out = []
     for region, results in group_by_country(survey_answers(rows)).items():
-        for kind, payload in CalculateNPS(period_type, run_period, months).process({'region': region, 'results': results}):
-            if kind == 'nps':
-                out.append(payload._asdict())
+        for payload in CalculateNPS(period_type, run_period, months).process({'region': region, 'results': results}):
+            out.append(payload._asdict())
     return sorted(out, key=lambda r: (r['month'], r['country']))
 
 
@@ -77,3 +76,35 @@ def test_answers_without_date_are_dropped():
     assert nps_rows(results, run_period='2026-11') == [
         {'month': '2026-11', 'country': 'RU', 'total': 1, 'promoters': 0, 'neutral': 0, 'detractors': 1}
     ]
+
+
+def reviews_of(results):
+    return [review._asdict() for review in format_reviews(results)]
+
+
+def test_review_sheet_gets_only_rows_with_text():
+    bare_answer = {'user_uuid': 'u1', 'country': 'RU', 'date': datetime(2026, 11, 5), 'score': 9, 'review': None, 'source': 'survey'}
+    blank_reply = {'user_uuid': 'u2', 'country': 'RU', 'date': datetime(2026, 11, 6), 'score': 10, 'review': '   ', 'source': 'chat'}
+    text_reply = {'user_uuid': 'u3', 'user_name': 'n', 'country': 'RU', 'date': datetime(2026, 11, 7), 'score': 10,
+                  'review': 'Отличный браслет', 'category': 'promoter', 'source': 'chat'}
+    rows = reviews_of([bare_answer, blank_reply, text_reply])
+    assert len(rows) == 1
+    assert rows[0]['user_uuid'] == 'u3' and rows[0]['review'] == 'Отличный браслет' and rows[0]['score'] == 10
+    assert (rows[0]['date'], rows[0]['quarter'], rows[0]['country']) == ('2026-11-07', '2026 Q4', 'RU')
+    assert reviews_of([bare_answer]) == []
+    # a text without a score still goes to the sheet, with score 0
+    assert reviews_of([dict(text_reply, score=None)])[0]['score'] == 0
+
+
+def test_survey_answers_never_reach_the_review_sheet():
+    rows = run_logic(export_rows())
+    assert sum(r['total'] for r in rows) == 5          # all five answers are in the BigQuery rows ...
+    answers = survey_answers(export_rows())
+    assert reviews_of(answers) == []                   # ... and none of them is a review row
+
+
+def test_calculate_nps_yields_only_nps_rows():
+    results = survey_answers(export_rows())
+    outputs = list(CalculateNPS().process({'region': 'RU', 'results': [r for r in results if r['country'] == 'RU']}))
+    assert [type(o).__name__ for o in outputs] == ['Row'] * len(outputs)
+    assert sorted(o.month for o in outputs) == ['2026-10', '2026-11']
