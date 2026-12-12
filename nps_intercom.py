@@ -1055,25 +1055,25 @@ class WriteReviewsToSheets(beam.DoFn):
         self.spreadsheet_id = spreadsheet_id
         self.credentials_path = credentials_path
 
-    def process(self, _, review_records):
-        """``review_records`` is the list of the collected review records; only those with a text go to the sheet."""
-        reviews_as_list = format_reviews(review_records or [])
-        if not reviews_as_list:
+    def process(self, _, reviews_as_list):
+        """``reviews_as_list`` is the list of the collected review records; only those with a text go to the sheet."""
+        reviews = format_reviews(reviews_as_list or [])
+        if not reviews:
             logging.warning("No review with a text – nothing to write")
             return
 
         try:
-            logging.info(f"{len(reviews_as_list)} reviews were passed to the Google Sheets write function")
+            logging.info(f"{len(reviews)} reviews were passed to the Google Sheets write function")
 
             results = write_to_sheets(
-                reviews_as_list,
+                reviews,
                 self.spreadsheet_id,
                 credentials_path=self.credentials_path
             )
-            
+
             if results:
                 total_written = sum(result.get('updatedRows', 0) for result in results)
-                logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews_as_list)} passed")
+                logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews)} passed")
                 yield {'status': 'success', 'written_reviews': total_written}
             else:
                 logging.warning("Write to Google Sheets skipped, empty result")
@@ -1451,6 +1451,20 @@ def sql_literal(value):
     raise ValueError(f"unsupported literal {value!r}")
 
 
+def in_review_sheet(review, sheet_month=None):
+    """True for a review with a text that goes to the review sheet.
+
+    Without ``sheet_month`` every review goes (the run covers one month). With restatement the run
+    covers several months and would append every text again on each of them; then only the reviews
+    of the latest reported month go, so each text reaches the sheet once.
+    """
+    if not str(review.get('review') or '').strip():
+        return False
+    if sheet_month and (review.get('date') is None or review['date'].strftime('%Y-%m') != sheet_month):
+        return False
+    return True
+
+
 def create_reviews_table_script(table):
     """CREATE TABLE IF NOT EXISTS for the reviews table with the pipeline schema."""
     columns = ', '.join(f"{field['name']} {SQL_TYPES[field['type']]}" for field in REVIEW_SCHEMA['fields'])
@@ -1650,8 +1664,14 @@ def run(argv=None):
             logging.info("Google Sheets write is off (spreadsheet_id is empty)")
             return
 
-        # Reviews with a text → Google Sheets
-        reviews_as_list = reviews | "Collect Reviews" >> beam.combiners.ToList()
+        # Reviews with a text → Google Sheets; under restatement only those of the latest reported month
+        sheet_month = months[-1] if (restate_months and months) else None
+        if sheet_month:
+            logging.info(f"Reviews of {sheet_month} go to the review sheet (the run reports {months})")
+        reviews_for_sheets = reviews | "Reviews of the reported month" >> beam.Filter(
+            lambda review: in_review_sheet(review, sheet_month)
+        )
+        reviews_as_list = reviews_for_sheets | "Collect Reviews" >> beam.combiners.ToList()
 
         sheets_result = dummy_input | "Write Reviews to Sheets" >> beam.ParDo(
             WriteReviewsToSheets(
