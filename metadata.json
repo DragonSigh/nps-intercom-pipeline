@@ -1,6 +1,6 @@
 {
   "name": "Intercom NPS Pipeline",
-  "description": "Pipeline that exports NPS survey answers from Intercom (all published versions of the survey question), calculates NPS per month and survey language, and appends it to BigQuery. Optionally searches Intercom conversations for replies to NPS follow-up chats and writes reviews to Google Sheets.",
+  "description": "Pipeline that exports NPS survey answers from Intercom (the series Measure NPS and follow-up in all published versions of its question, and the one-off surveys NPS_ENG/NPS_RU/NPS_JP of 2024-2025), calculates NPS per month and survey language, and appends it to BigQuery. Optionally searches Intercom conversations for replies to NPS follow-up chats and writes reviews to Google Sheets.",
   "parameters": [
     {
       "name": "api_key",

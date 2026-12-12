@@ -1,7 +1,7 @@
 # -------- project-wide vars (override in CI) -----------------
 PROJECT_ID      ?= healbe-1071
 REGION          ?= us-central1
-IMAGE_TAG       ?= 1.2.0
+IMAGE_TAG       ?= 1.2.1
 IMAGE           := gcr.io/$(PROJECT_ID)/nps-intercom-pipeline:$(IMAGE_TAG)
 TEMPLATE_GCS    ?= gs://healbe_analytics/templates/nps_intercom_pipeline.json
 

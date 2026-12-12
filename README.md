@@ -63,14 +63,13 @@ python nps_intercom.py \
 - Rows of the other export files (receipts, long-format answers with a generic `response` column, events) are skipped by their header and are never counted, in any mode.
 - The month of an answer is the month of `received_at` (the time the survey was sent, UTC). A row without `received_at` is skipped.
 - Country is the survey language: `RU` → RU, `ENG` → US, `JP` → JP.
+- The one-off surveys `NPS_ENG`, `NPS_RU`, `NPS_JP` (2024 – May 2025) used another question text. An answer to it counts only when the receipt file of the export names the survey (`content_title` is one of these three), so other surveys that share the text — `NPS_EarlyBirds_JP` — stay out. The series question needs no such proof.
 - NPS classes: promoters 9–10, neutral 7–8, detractors 0–6.
 - Rows are deduplicated by `receipt_id`, so neighbouring export windows may overlap without double counting.
 
 Things to know about the export itself:
 
 - An export window includes the answers **given** in the window, whatever the send date, plus the surveys sent in the window. A monthly job run on the 1st therefore misses the answers given after its export (a few per cent of a month); a later date-range run picks them up.
-- Only the question texts configured in `NPS_SURVEYS` are recognised. The one-off surveys `NPS_RU` / `NPS_ENG` / `NPS_JP` (July 2024 – May 2025) used other texts and are not counted.
-
 ## 4 Deployment
 
 ```bash
@@ -80,7 +79,23 @@ make cloud-build template-only    # without Docker: Cloud Build (kaniko) pushes 
 
 `make template-only` rewrites the Flex Template file from `IMAGE` and `metadata.json`; keep a copy of the previous template next to it and never overwrite an existing image tag.
 
-## 5 Offline check against exports on disk
+## 5 Backfill tools (BigQuery)
+
+```bash
+# copy the production table to a backup table + CSV snapshot, print the control numbers
+python tools/bq_backup_table.py --source healbe-1071:backend.nps_metrics \
+  --copy-to healbe-1071:staging.nps_metrics_backup_YYYYMMDD --csv snapshot.csv
+
+# checks + dry run; add --execute to replace the rows of a month range in one transaction
+python tools/bq_replace_rows.py --target healbe-1071:backend.nps_metrics \
+  --draft healbe-1071:staging.nps_backfill_YYYYMM_YYYYMM --from 2025-06 --to 2026-11 \
+  --backup healbe-1071:staging.nps_metrics_backup_YYYYMMDD [--execute]
+```
+
+Both use the access token of the active gcloud account; a dry run of the DML is also the check that the account
+may modify the table (BigQuery refuses it with `bigquery.tables.updateData denied` otherwise).
+
+## 6 Offline check against exports on disk
 
 ```bash
 python tools/offline_check.py --start 2025-06-01 --end 2026-12-01 \
@@ -90,7 +105,7 @@ python tools/offline_check.py --start 2025-06-01 --end 2026-12-01 \
 
 Runs the parsing and the aggregation of the pipeline on CSV files of Intercom exports already downloaded (no Dataflow, no Intercom) and compares every month × language with a reference table.
 
-## 6 BigQuery Schema
+## 7 BigQuery Schema
 
 | Field       | Type    | Description                                 |
 |-------------|---------|---------------------------------------------|
