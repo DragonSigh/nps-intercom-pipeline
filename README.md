@@ -4,7 +4,7 @@ Deployable Flex-Template that exports Net Promoter Score (NPS) survey responses 
 
 - **BigQuery**: aggregated NPS per month & survey language (rows are appended, or rewritten together with the previous months in restatement mode)
 - **BigQuery** (optional): free-form answers — replies to the NPS follow-up chats and the texts written into the one-off surveys
-- **Google Sheets** (optional): the same free-form answers, rows with a text only
+- **Google Sheets** (optional): the same free-form answers, rows with a text only, in the six-column layout of the existing sheet
 
 ---
 
@@ -103,6 +103,18 @@ make cloud-build template-only    # without Docker: Cloud Build (kaniko) pushes 
 After the export is parsed, the pipeline compares the NPS survey receipts that have an answer event with the answers it counted; when answers are missing or a survey row carries an NPS-like value outside the configured question columns (a re-issued question text), it writes a warning with the counters and the column names into the log — and keeps running. A new question text then goes into `NPS_SURVEYS`.
 
 `make template-only` rewrites the Flex Template file from `IMAGE` and `metadata.json`; keep a copy of the previous template next to it and never overwrite an existing image tag.
+
+### The review sheet and the worker's credentials
+
+The Sheets API accepts only the `spreadsheets` (or Drive) OAuth scope. On a Dataflow worker the default credentials belong to the worker service account, but their token carries the scopes of the VM (`cloud-platform` and a few more) — asking `google.auth.default(scopes=[...])` for another scope changes nothing, and the Sheets API answers `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT`. So, without `--credentials_path`, the pipeline asks the IAM Credentials API for a short-lived token of the same service account with the Sheets scope (no key file). That needs the worker service account to hold `roles/iam.serviceAccountTokenCreator` on itself:
+
+```bash
+gcloud iam service-accounts add-iam-policy-binding PROJECT_NUMBER-compute@developer.gserviceaccount.com \
+  --member=serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com \
+  --role=roles/iam.serviceAccountTokenCreator --project=PROJECT_ID
+```
+
+With `--credentials_path` a service-account key file is used instead. A failed sheet write fails the job (it used to be swallowed: the sheet had not been updated for a year and a half while the job stayed green); the sheet is written after the BigQuery tables.
 
 ## 5 Backfill tools (BigQuery)
 

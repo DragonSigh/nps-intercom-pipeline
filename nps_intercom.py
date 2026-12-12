@@ -15,6 +15,9 @@ from datetime import datetime, date, timedelta, timezone
 import csv
 import math
 import google.auth
+import google.oauth2.credentials
+from google.auth import compute_engine
+from google.auth.transport.requests import Request as AuthRequest
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -25,6 +28,13 @@ from apache_beam.io.gcp.bigquery import WriteToBigQuery
 # Размер батча для Google Sheets
 BATCH_SIZE = 50
 MAX_RETRIES = 3
+
+# Google Sheets: the scope the API accepts, the scope the worker's own token carries, and the layout of the
+# review sheet — the code writes exactly the columns the sheet already has.
+SHEETS_SCOPES = ['https://www.googleapis.com/auth/spreadsheets']
+IAM_CREDENTIALS_API = 'https://iamcredentials.googleapis.com/v1'
+REVIEW_SHEET = 'NPS Reviews'
+REVIEW_SHEET_COLUMNS = ['user_uuid', 'country', 'date', 'quarter', 'score', 'review']
 
 # Intercom content data export: one job covers at most 90 days and a workspace may have two active jobs at a time.
 # https://developers.intercom.com/docs/references/rest-api/api.intercom.io/data-export/createdataexport
@@ -929,151 +939,119 @@ class CalculateNPS(beam.DoFn):
             yield nps_result
 
 
-def write_to_sheets(reviews, spreadsheet_id, spreadsheet_name='NPS Data', credentials_path=None):
-    """Writes reviews data to Google Sheets with improved error handling."""
-    
+def short_lived_sheets_token(credentials, lifetime_seconds=3600):
+    """A spreadsheets-scoped access token for the service account of compute credentials.
+
+    On a Dataflow VM the default token carries the scopes of the VM (cloud-platform and a few more) and
+    the Sheets API rejects it with ACCESS_TOKEN_SCOPE_INSUFFICIENT; asking for another scope changes
+    nothing, the metadata server returns the scopes of the VM. The IAM Credentials API mints a token
+    for the same service account with the scopes it is asked for; the worker needs
+    ``iam.serviceAccounts.getAccessToken`` on its own account (``roles/iam.serviceAccountTokenCreator``).
+    """
+    credentials.refresh(AuthRequest())
+    email = getattr(credentials, 'service_account_email', None)
+    if not email:
+        raise RuntimeError('the default credentials carry no service account e-mail')
+    response = requests.post(
+        f"{IAM_CREDENTIALS_API}/projects/-/serviceAccounts/{email}:generateAccessToken",
+        headers={'Authorization': f"Bearer {credentials.token}", 'Content-Type': 'application/json'},
+        json={'scope': SHEETS_SCOPES, 'lifetime': f'{int(lifetime_seconds)}s'},
+        timeout=120,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"IAM Credentials API generateAccessToken -> HTTP {response.status_code}: "
+                           f"{response.text[:300]}")
+    logging.info(f"Sheets access token for {email} minted through the IAM Credentials API")
+    return google.oauth2.credentials.Credentials(token=response.json()['accessToken'])
+
+
+def sheets_credentials(credentials_path=None):
+    """Credentials for the Google Sheets API.
+
+    A service-account key file (``--credentials_path``) is used when given. Otherwise the default
+    credentials of the worker: on a Dataflow VM they belong to the worker service account but carry
+    the scopes of the VM, which the Sheets API does not accept — then a short-lived token of the same
+    service account with the Sheets scope is minted through the IAM Credentials API (no key needed).
+    """
+    if credentials_path:
+        logging.info(f"Using service-account credentials from file: {credentials_path}")
+        return service_account.Credentials.from_service_account_file(credentials_path, scopes=SHEETS_SCOPES)
+    credentials, _ = google.auth.default()
+    if isinstance(credentials, service_account.Credentials):
+        return credentials.with_scopes(SHEETS_SCOPES)
+    if isinstance(credentials, compute_engine.Credentials):
+        return short_lived_sheets_token(credentials)
+    credentials, _ = google.auth.default(scopes=SHEETS_SCOPES)   # a local run: the scope is asked directly
+    return credentials
+
+
+def write_to_sheets(reviews, spreadsheet_id, credentials_path=None):
+    """Appends the reviews to the 'NPS Reviews' sheet, in the layout the sheet already has.
+
+    Every error raises: a silent sheet write had been failing for a year and a half while the job
+    stayed green.
+    """
     if not reviews:
         logging.warning("Empty reviews list – nothing to write to Google Sheets")
         return None
-        
+
     logging.info(f"Starting to write {len(reviews)} reviews to Google Sheets (ID: {spreadsheet_id})")
-    
-    # Authenticate
-    try:
-        if credentials_path:
-            logging.info(f"Using service-account credentials from file: {credentials_path}")
-            credentials = service_account.Credentials.from_service_account_file(
-                credentials_path, 
-                scopes=['https://www.googleapis.com/auth/spreadsheets']
-            )
-        else:
-            logging.info("Using Application Default Credentials")
-            logging.warning("IMPORTANT: Dataflow's default service account may not have Google Sheets API access. "
-                          "Consider using --credentials_path with a service account that has 'Google Sheets API' enabled.")
-            credentials, _ = google.auth.default(
-                scopes=['https://www.googleapis.com/auth/spreadsheets']
-            )
-        
-        service = build('sheets', 'v4', credentials=credentials)
-    except Exception as e:
-        logging.error(f"Failed to authenticate with Google Sheets: {e}")
-        logging.error("If using Dataflow, ensure your service account has Google Sheets API permissions "
-                     "or use --credentials_path parameter")
-        return None
-    
-    try:
-        # Get list of existing sheets
-        sheet_metadata = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
-        sheets = sheet_metadata.get('sheets', '')
-        
-        # Check if the "NPS Reviews" sheet already exists
-        reviews_sheet_id = None
-        for sheet in sheets:
-            if sheet['properties']['title'] == 'NPS Reviews':
-                reviews_sheet_id = sheet['properties']['sheetId']
-                break
-        
-        # Create the sheet if it does not exist
-        if not reviews_sheet_id:
-            logging.info("'NPS Reviews' sheet not found, creating a new one")
-            body = {
-                'requests': [{
-                    'addSheet': {
-                        'properties': {
-                            'title': 'NPS Reviews',
-                            'gridProperties': {
-                                'rowCount': 2000,
-                                'columnCount': 9
-                            }
-                        }
-                    }
-                }]
-            }
-            response = service.spreadsheets().batchUpdate(
-                spreadsheetId=spreadsheet_id,
-                body=body
-            ).execute()
-            
-            # Add headers
-            service.spreadsheets().values().update(
-                spreadsheetId=spreadsheet_id,
-                range='NPS Reviews!A1:I1',
-                valueInputOption='RAW',
-                body={
-                    'values': [['user_uuid', 'user_name', 'user_email', 'country', 'date', 'quarter', 'score', 'review', 'category']]
-                }
-            ).execute()
-            logging.info("Created a new sheet and added headers")
-        else:
-            logging.info("Found existing sheet 'NPS Reviews'")
-        
-        # Get the number of existing rows
-        response = service.spreadsheets().values().get(
-            spreadsheetId=spreadsheet_id,
-            range='NPS Reviews!A:A'
-        ).execute()
-        values = response.get('values', [])
-        next_row = len(values) + 1
-        logging.info(f"Detected {next_row-1} existing rows, starting to write from row {next_row}")
-        
-        # Format data for upload
-        review_values = []
-        for review in reviews:
-            if hasattr(review, '_asdict'):
-                review_dict = review._asdict()
-            else:
-                review_dict = review
-                
-            review_values.append([
-                review_dict.get('user_uuid', ''),
-                review_dict.get('user_name', ''),
-                review_dict.get('user_email', ''),
-                review_dict.get('country', ''),
-                review_dict.get('date', ''),
-                review_dict.get('quarter', ''),
-                str(review_dict.get('score', 0)),
-                review_dict.get('review', ''),
-                review_dict.get('category', '')
-            ])
-        
-        # Write data in batches
-        total_written = 0
-        results = []
-        
-        for i in range(0, len(review_values), BATCH_SIZE):
-            batch = review_values[i:i + BATCH_SIZE]
-            current_row = next_row + i
-            
-            logging.info(f"Writing batch {i//BATCH_SIZE + 1} of {len(batch)} reviews starting from row {current_row}")
-            
-            body = {'values': batch}
-            try:
-                result = service.spreadsheets().values().update(
-                    spreadsheetId=spreadsheet_id,
-                    range=f'NPS Reviews!A{current_row}',
-                    valueInputOption='RAW',
-                    body=body
-                ).execute()
-                
-                updated_rows = result.get('updatedRows', 0)
-                total_written += updated_rows
-                results.append(result)
-                
-                logging.info(f"Successfully wrote {updated_rows} rows for batch {i//BATCH_SIZE + 1}")
-            except Exception as e:
-                logging.error(f"Error while writing batch {i//BATCH_SIZE + 1}: {str(e)}")
-        
-        logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(review_values)} passed")
-        return results
-        
-    except Exception as e:
-        logging.error(f"Error in Google Sheets operations: {e}")
-        return None
+
+    credentials = sheets_credentials(credentials_path)
+    service = build('sheets', 'v4', credentials=credentials, cache_discovery=False)
+
+    sheet_metadata = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+    sheets = sheet_metadata.get('sheets', [])
+
+    # Create the review sheet with the header when it does not exist
+    if not any(sheet['properties']['title'] == REVIEW_SHEET for sheet in sheets):
+        logging.info(f"'{REVIEW_SHEET}' sheet not found, creating a new one")
+        add_sheet = {'addSheet': {'properties': {'title': REVIEW_SHEET,
+                                                  'gridProperties': {'rowCount': 2000, 'columnCount': len(REVIEW_SHEET_COLUMNS)}}}}
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={'requests': [add_sheet]}).execute()
+        service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id, range=f"{REVIEW_SHEET}!A1", valueInputOption='RAW',
+            body={'values': [REVIEW_SHEET_COLUMNS]}).execute()
+    else:
+        header = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id,
+                                                     range=f"{REVIEW_SHEET}!A1:{chr(64 + len(REVIEW_SHEET_COLUMNS))}1").execute()
+        if (header.get('values') or [[]])[0][:len(REVIEW_SHEET_COLUMNS)] != REVIEW_SHEET_COLUMNS:
+            logging.warning(f"'{REVIEW_SHEET}' header {header.get('values')} differs from {REVIEW_SHEET_COLUMNS}: "
+                            "the rows are still written in the code layout")
+
+    # The first free row: one row per value of column A (header included)
+    values = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id, range=f"{REVIEW_SHEET}!A:A").execute().get('values', [])
+    next_row = len(values) + 1
+    logging.info(f"Detected {next_row - 1} existing rows, starting to write from row {next_row}")
+
+    rows = []
+    for review in reviews:
+        review_dict = review._asdict() if hasattr(review, '_asdict') else review
+        rows.append([str(review_dict.get('user_uuid', '')), str(review_dict.get('country', '')),
+                     str(review_dict.get('date', '')), str(review_dict.get('quarter', '')),
+                     str(review_dict.get('score', 0)), str(review_dict.get('review', ''))])
+
+    results = []
+    for i in range(0, len(rows), BATCH_SIZE):
+        current_row = next_row + i
+        result = service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id, range=f"{REVIEW_SHEET}!A{current_row}", valueInputOption='RAW',
+            body={'values': rows[i:i + BATCH_SIZE]}).execute()
+        results.append(result)
+        logging.info(f"Wrote {result.get('updatedRows', 0)} rows starting from row {current_row}")
+
+    total_written = sum(result.get('updatedRows', 0) for result in results)
+    logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(rows)} passed")
+    return results
 
 
 class WriteReviewsToSheets(beam.DoFn):
-    """DoFn that writes reviews into Google Sheets with batching."""
-    
+    """DoFn that writes the reviews into the review sheet.
+
+    An error fails the pipeline: the sheet is configured on purpose, and a write that fails silently
+    would go unnoticed for months (it did).
+    """
+
     def __init__(self, spreadsheet_id, credentials_path=None):
         self.spreadsheet_id = spreadsheet_id
         self.credentials_path = credentials_path
@@ -1085,27 +1063,15 @@ class WriteReviewsToSheets(beam.DoFn):
             logging.warning("No review with a text – nothing to write")
             return
 
-        try:
-            logging.info(f"{len(reviews)} reviews were passed to the Google Sheets write function")
-
-            results = write_to_sheets(
-                reviews,
-                self.spreadsheet_id,
-                credentials_path=self.credentials_path
-            )
-
-            if results:
-                total_written = sum(result.get('updatedRows', 0) for result in results)
-                logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews)} passed")
-                yield {'status': 'success', 'written_reviews': total_written}
-            else:
-                logging.warning("Write to Google Sheets skipped, empty result")
-                yield {'status': 'no_data', 'written_reviews': 0}
-                
-        except Exception as e:
-            error_message = str(e)
-            logging.error(f"Error writing to Google Sheets: {error_message}")
-            yield {'status': 'error', 'error': error_message}
+        logging.info(f"{len(reviews)} reviews were passed to the Google Sheets write function")
+        results = write_to_sheets(reviews, self.spreadsheet_id, credentials_path=self.credentials_path)
+        if not results:
+            logging.warning("Write to Google Sheets skipped, empty result")
+            yield {'status': 'no_data', 'written_reviews': 0}
+            return
+        total_written = sum(result.get('updatedRows', 0) for result in results)
+        logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews)} passed")
+        yield {'status': 'success', 'written_reviews': total_written}
 
 
 def period_selection(start_date, end_date, date_range, debug_mode, period_type='monthly'):
@@ -1675,13 +1641,16 @@ def run(argv=None):
                 create_disposition=beam.io.BigQueryDisposition.CREATE_IF_NEEDED
             )
 
+        # The sheet is written after the reviews table (when it is written at all): the primary outputs
+        # first, the secondary sink last, so a failing sheet write does not cut them off
+        after_reviews = dummy_input
         if known_args.reviews_table:
             # Free-form answers → reviews table; the rows of the same receipts are replaced in one transaction
             review_records = reviews | "Collect review records" >> beam.combiners.ToList()
             reviews_result = review_records | "Reshuffle review records" >> beam.Reshuffle() | "Replace reviews in BigQuery" >> beam.ParDo(
                 ReplaceReviews(known_args.reviews_table)
             )
-            reviews_result | "Log reviews result" >> beam.Map(
+            after_reviews = reviews_result | "Log reviews result" >> beam.Map(
                 lambda result: logging.info(f"Reviews table result: {result}")
             )
 
@@ -1698,7 +1667,7 @@ def run(argv=None):
         )
         reviews_as_list = reviews_for_sheets | "Collect Reviews" >> beam.combiners.ToList()
 
-        sheets_result = dummy_input | "Write Reviews to Sheets" >> beam.ParDo(
+        sheets_result = after_reviews | "Write Reviews to Sheets" >> beam.ParDo(
             WriteReviewsToSheets(
                 known_args.spreadsheet_id,
                 known_args.credentials_path
