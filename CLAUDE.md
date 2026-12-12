@@ -85,15 +85,18 @@ Use a new image tag for every release (`IMAGE_TAG` in the Makefile), never overw
 - **`nps_question_columns`, `extract_score`**: pure functions that find the answer of a row in all versions of the NPS question
 - **`rows_from_csv`, `oneoff_receipt_ids`, `rows_from_archive`, `survey_answers`, `group_by_country`**: pure parsing of the export — only rows with an NPS score survive, deduplicated by `receipt_id`, dated by `received_at`; the receipt file supplies the receipt ids of the one-off surveys
 - **`split_into_windows`, `whole_months`, `period_selection`, `nps_rows`**: pure period logic — export windows of at most 90 days, whole months of a date range, aggregation
-- **`IntercomService`**: creates export jobs (one per window, one at a time), polls, downloads
-- **`FetchIntercomData`**: DoFn that fetches the export and emits answers grouped by country
-- **`CalculateNPS`**: DoFn that aggregates NPS per period and formats reviews
-- **`WriteReviewsToSheets`**: batch writes review data to Google Sheets
+- **`ReceiptIndex`, `receipt_index_from_csv`, `unnoticed_answers`**: the receipt file of the export — NPS survey receipts, one-off receipts, follow-up branch receipts — and the control that no answer of an NPS survey is lost (a warning in the log)
+- **`IntercomService`**: creates export jobs (one per window, one at a time), polls, downloads, reads a conversation
+- **`FetchIntercomData`**: DoFn that fetches the export and emits answers grouped by country (main) and the free-form answers (tag `reviews`)
+- **`CalculateNPS`**: DoFn that aggregates NPS per period and country
+- **`collect_reviews`, `review_records`, `survey_text_answers`, `ReplaceReviews`**: free-form answers — chats of the follow-up branches and texts of the one-off surveys — and their transactional write
+- **`restate_period`, `ReplaceMonths`**: restatement of the previous months in one transaction
+- **`WriteReviewsToSheets`**: batch writes the reviews that have a text to Google Sheets
 
 ### Data Flow
 1. **Export jobs**: one Intercom content data export per window of at most 90 days; a date range longer than that is fetched window by window and merged
 2. **Multi-language Processing**: a row counts once, for the language whose question it answers
-3. **Dual Output**: NPS aggregates → BigQuery (append), reviews → Google Sheets (optional)
+3. **Outputs**: NPS aggregates → BigQuery (append, or a transaction over several months with `--restate_months`), free-form answers → a BigQuery table (`--reviews_table`, rows of the same receipts replaced in a transaction) and → Google Sheets (rows with a text only, optional)
 4. **Period Filtering**: regular job = one period back (`period_type`, `period_offset`); date range (`start_date` + `end_date`) = every whole month of the range; debug = no filter
 
 ### Key Configuration (NPS_SURVEYS)
@@ -108,7 +111,7 @@ NPS_SURVEYS = {
     # RU and JP configurations
 }
 ```
-`nps_question` is the text of the series' NPS question (June 2025 on); `oneoff_question` / `oneoff_title` describe the one-off surveys `NPS_ENG` / `NPS_RU` / `NPS_JP` (2024 – May 2025). Only columns with these texts (with or without a ` (2)` … suffix) are read. An answer to the one-off question counts only when the receipt file of the export has the receipt with `content_title` = `oneoff_title` — the definition of the reference numbers; other surveys with the same text (`NPS_EarlyBirds_JP`) stay out.
+`nps_question` is the text of the series' NPS question (June 2025 on); `oneoff_question` / `oneoff_title` / `oneoff_text_question` describe the one-off surveys `NPS_ENG` / `NPS_RU` / `NPS_JP` (2024 – May 2025) and their free-text question. Only columns with these texts (with or without a ` (2)` … suffix) are read. An answer to the one-off question counts only when the receipt file of the export has the receipt with `content_title` = `oneoff_title` — the definition of the reference numbers; other surveys with the same text (`NPS_EarlyBirds_JP`) stay out.
 
 ### Dependencies
 - **Apache Beam 2.66.0** with GCP extensions for Dataflow
@@ -137,10 +140,17 @@ NPS_SURVEYS = {
 
 ### NPS calculation
 - Promoters (9-10), Neutral (7-8), Detractors (0-6); only survey answers count, chat replies never do
-- BigQuery write is `WRITE_APPEND`: one row per month and language only because the job runs once a month
+- BigQuery write is `WRITE_APPEND`: one row per month and language only because the job runs once a month; with `--restate_months=N` the reported months are rewritten in one transaction instead
+- After parsing, `unnoticed_answers` compares the answered NPS survey receipts with the counted answers and logs a warning when answers are lost or an unknown column holds an NPS-like value (a new version of the question): the job does not fail
+
+### Free-form answers
+- Follow-up chats are found by the `conversation_id` of the branch receipts of the export (no conversation search); one GET per replied branch
+- Each reply is matched with the latest survey of the same user sent before it (same language first): its score and sent time go into the record, NULL when there is no such survey
+- The branch kind comes from the first message of the chat, the receipt title as a fallback
+- The texts of the one-off surveys come from the export itself (they need the receipt title, like the one-off scores)
 
 ### Google Sheets Integration
-- Skipped entirely when `--spreadsheet_id` is empty; the conversation search is skipped when `--fetch_chat_reviews=false`
+- Skipped entirely when `--spreadsheet_id` is empty; the follow-up chats are not read when `--fetch_chat_reviews=false`; only reviews with a text go to the sheet
 - Auto-creates "NPS Reviews" sheet if not exists
 - Appends to existing data (finds next empty row)
 - Batch writes (50 rows per batch) with progress logging
@@ -155,3 +165,4 @@ NPS_SURVEYS = {
 - **tools/offline_check.py**: offline reconciliation of the pipeline logic with exports on disk
 - **tools/launch_template.py**: launch of the Flex Template through the Dataflow REST API (`validateOnly` first, key from an env file)
 - **tools/bq_backup_table.py**, **tools/bq_replace_rows.py**, **tools/bq_common.py**: backup of the BigQuery table and replacement of a month range in one transaction (checks, dry run, verification)
+- **tools/backfill_reviews.py**: free-form answers of all exports on disk into the reviews table
