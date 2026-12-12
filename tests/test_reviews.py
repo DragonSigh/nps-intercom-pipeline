@@ -9,8 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import nps_intercom  # noqa: E402
 from nps_intercom import (  # noqa: E402
-    NPS_SURVEYS, ReplaceReviews, collect_reviews, conversation_replies, create_reviews_table_script, html_to_text,
-    latest_survey_before, receipt_index_from_csv, replace_reviews_script, review_records, starter_branch,
+    NPS_SURVEYS, ReplaceReviews, collect_reviews, conversation_replies, create_reviews_table_script, html_to_text, in_review_sheet,
+    latest_survey_before, receipt_index_from_csv, replace_reviews_script, review_records, reply_events_from_csv,
+    starter_branch,
     survey_text_answers, sql_literal, utc_datetime,
 )
 
@@ -235,3 +236,39 @@ def test_fetch_dofn_emits_answers_and_tagged_reviews(monkeypatch):
     assert [(o['region'], len(o['results'])) for o in answers] == [('RU', 1)]
     off = list(nps_intercom.FetchIntercomData('key', '2026-11-01', '2026-12-01', False).process(None))
     assert all(not isinstance(o, nps_intercom.beam.pvalue.TaggedOutput) for o in off) and len(off) == 1
+
+
+def test_review_sheet_gets_only_the_latest_month_under_restatement():
+    text = {'review': 'Отлично!', 'date': datetime(2026, 11, 7, 10)}
+    assert in_review_sheet(text) is True and in_review_sheet(text, None) is True
+    assert in_review_sheet(text, '2026-11') is True
+    assert in_review_sheet(text, '2026-12') is False            # an older month is not appended again
+    assert in_review_sheet(dict(text, review='  '), '2026-11') is False
+    assert in_review_sheet(dict(text, date=None), '2026-11') is False
+
+
+def test_sheet_writer_is_called_the_way_the_graph_calls_it(monkeypatch):
+    written = []
+    monkeypatch.setattr(nps_intercom, 'write_to_sheets',
+                        lambda reviews, spreadsheet_id, credentials_path=None: written.append((spreadsheet_id, len(reviews))) or [{"updatedRows": len(reviews)}])
+    record = {'receipt_id': '11', 'conversation_id': 'c1', 'user_uuid': 'u1', 'user_external_id': None, 'user_name': 'Ann',
+              'user_email': 'a@example.com', 'country': 'RU', 'survey_received_at': None, 'date': datetime(2026, 11, 1, 10, 10),
+              'score': 9, 'category': 'promoter', 'review': 'Отлично!', 'source': 'survey_chat'}
+    # the graph passes the side input by the keyword reviews_as_list
+    result = list(nps_intercom.WriteReviewsToSheets('sheet-1').process(None, reviews_as_list=[record]))
+    assert result == [{'status': 'success', 'written_reviews': 1}] and written == [('sheet-1', 1)]
+    assert list(nps_intercom.WriteReviewsToSheets('sheet-1').process(None, reviews_as_list=[])) == []
+
+
+def test_reply_events_come_from_the_reply_file_and_mark_a_branch_replied():
+    events = reply_events_from_csv(b"receipt_id,replied_at\n35271306425,2026-11-08T08:03:51.000Z\n,2026-11-08T08:03:51.000Z\n111,\n")
+    assert events.reply_events == {'35271306425'} and events.found is False
+    assert reply_events_from_csv(b'receipt_id,received_at\n1,x\n').reply_events == set()
+    # the branch was sent in one export window and answered in the next: first_reply is empty, the event is there
+    receipts = receipt_index_from_csv(receipts_csv(branch('b1', 'c1', replied=False), branch('b2', 'c2', replied=False)))
+    assert collect_reviews(FakeService({}), [], receipts, [], pause=0) == []
+    receipts.merge(reply_events_from_csv(b"receipt_id,replied_at\nb1,2026-11-08T08:03:51.000Z\n"))
+    conv = conversation('c1', STARTERS['promoter'], [part('comment', 'user', 'Отлично!', epoch('2026-11-01T10:10:00'))])
+    service = FakeService({'c1': conv})
+    records = collect_reviews(service, [], receipts, [], pause=0)
+    assert service.asked == ['c1'] and [r['review'] for r in records] == ['Отлично!']

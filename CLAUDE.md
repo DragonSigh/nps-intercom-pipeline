@@ -144,7 +144,8 @@ NPS_SURVEYS = {
 - After parsing, `unnoticed_answers` compares the answered NPS survey receipts with the counted answers and logs a warning when answers are lost or an unknown column holds an NPS-like value (a new version of the question): the job does not fail
 
 ### Free-form answers
-- Follow-up chats are found by the `conversation_id` of the branch receipts of the export (no conversation search); one GET per replied branch
+- Follow-up chats are found by the `conversation_id` of the branch receipts of the export (no conversation search); one GET per replied branch. A reply counts when the receipt row has `first_reply` or any export window has the reply event (`reply_*.csv`): a receipt row is exported only in the window of its send and carries only the events of that window
+- Under restatement the review sheet gets only the texts of the latest reported month (the sheet is append-only)
 - Each reply is matched with the latest survey of the same user sent before it (same language first): its score and sent time go into the record, NULL when there is no such survey
 - The branch kind comes from the first message of the chat, the receipt title as a fallback
 - The texts of the one-off surveys come from the export itself (they need the receipt title, like the one-off scores)

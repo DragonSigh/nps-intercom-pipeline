@@ -57,7 +57,7 @@ python nps_intercom.py \
   --restate_months=3
 ```
 
-`--restate_months=N` (regular monthly job only) reports the last month and the N months before it and rewrites all of them in the target table in one transaction (`DELETE` + `INSERT`), so late answers — given after the end of the month of their survey — get in with the following runs, and a rerun leaves no duplicates. The export then runs from the first day of the earliest of these months to today. Default is `0` (off): the scheduled job keeps appending the reported month only.
+`--restate_months=N` (regular monthly job only) reports the last month and the N months before it and rewrites all of them in the target table in one transaction (`DELETE` + `INSERT`), so late answers — given after the end of the month of their survey — get in with the following runs, and a rerun leaves no duplicates. The export then runs from the first day of the earliest of these months to today. Default is `0` (off): the scheduled job keeps appending the reported month only. The review sheet then gets only the texts of the latest reported month.
 
 ### Free-form answers
 
@@ -68,7 +68,7 @@ python nps_intercom.py \
   --reviews_table=project:dataset.nps_reviews
 ```
 
-With `--reviews_table` the free-form answers go to a BigQuery table: every reply the contact wrote in a follow-up chat of the series (the chat is found by the `conversation_id` of the branch receipt, one request per replied branch) and every text written into the one-off surveys of 2024–2025 (the text is in the export itself). Each record carries the language of the survey, the time the survey was sent, the time of the reply, the score of that survey (NULL when the survey is not found), the branch kind read from the first message of the chat, the text and the conversation id. The rows of the collected receipts are replaced in one transaction. `tools/backfill_reviews.py` collects the whole history from exports on disk.
+With `--reviews_table` the free-form answers go to a BigQuery table: every reply the contact wrote in a follow-up chat of the series (the chat is found by the `conversation_id` of the branch receipt, one request per replied branch; a reply is known from the receipt row or from a reply event of any export window, because a receipt row is exported only in the window of its send) and every text written into the one-off surveys of 2024–2025 (the text is in the export itself). Each record carries the language of the survey, the time the survey was sent, the time of the reply, the score of that survey (NULL when the survey is not found), the branch kind read from the first message of the chat, the text and the conversation id. The rows of the collected receipts are replaced in one transaction. `tools/backfill_reviews.py` collects the whole history from exports on disk.
 
 ### Debug mode (aggregate every period of the export, no period filter)
 

@@ -209,6 +209,7 @@ class ReceiptIndex:
               (the receipt has an answer event)
     branches: receipts of the follow-up branch messages of the series — the chats that carry the
               free-form answers: receipt_id, conversation_id, user, received_at, language, kind, replied
+    reply_events: receipt ids with a reply event in one of the export windows (reply_*.csv)
     """
 
     def __init__(self):
@@ -216,14 +217,16 @@ class ReceiptIndex:
         self.oneoff = set()
         self.surveys = {lang: {} for lang in NPS_SURVEYS}
         self.branches = []
+        self.reply_events = set()
 
     def merge(self, other):
-        """Add the receipts of another export window."""
+        """Add the receipts and the reply events of another export window."""
         self.found = self.found or other.found
         self.oneoff |= other.oneoff
         for lang, surveys in other.surveys.items():
             self.surveys[lang].update(surveys)
         self.branches.extend(other.branches)
+        self.reply_events |= other.reply_events
         return self
 
 
@@ -232,7 +235,7 @@ def receipt_index_from_csv(raw):
     reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
     fields = reader.fieldnames or []
     if not all(name in fields for name in ('receipt_id', 'content_title', 'series_title')):
-        return ReceiptIndex()
+        return reply_events_from_csv(raw)
     index = ReceiptIndex()
     index.found = True
     series_lang = {config['series_name']: lang for lang, config in NPS_SURVEYS.items()}
@@ -283,6 +286,26 @@ def receipt_index_from_csv(raw):
     return index
 
 
+def reply_events_from_csv(raw):
+    """Receipt ids with a reply event from a ``reply_*.csv`` of the export (``replied_at`` is set).
+
+    A receipt row is exported only in the window the message was sent in, and its ``first_reply``
+    is filled only when the reply fell into the same window; the reply event is exported in the
+    window it happened in. So a reply that comes after the end of the send window is seen only here.
+    Any other file gives an empty index.
+    """
+    reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
+    fields = reader.fieldnames or []
+    if 'receipt_id' not in fields or 'replied_at' not in fields:
+        return ReceiptIndex()
+    index = ReceiptIndex()
+    for row in reader:
+        receipt_id = (row.get('receipt_id') or '').strip()
+        if receipt_id and (row.get('replied_at') or '').strip():
+            index.reply_events.add(receipt_id)
+    return index
+
+
 def oneoff_receipt_ids(raw):
     """``receipt_id`` values of a receipt file of the export whose ``content_title`` is a one-off NPS survey."""
     return receipt_index_from_csv(raw).oneoff
@@ -293,7 +316,7 @@ def rows_from_archive(content):
 
     Returns ``(rows, receipts)``: the rows of the files that can hold NPS answers (the other files —
     events, long-format answers — are skipped by their header, so no row of another file is ever
-    counted, in any mode) and the ReceiptIndex built from the receipt file.
+    counted, in any mode) and the ReceiptIndex built from the receipt file and the reply events.
     """
     def read(raw):
         return rows_from_csv(raw), receipt_index_from_csv(raw)
@@ -1055,25 +1078,25 @@ class WriteReviewsToSheets(beam.DoFn):
         self.spreadsheet_id = spreadsheet_id
         self.credentials_path = credentials_path
 
-    def process(self, _, review_records):
-        """``review_records`` is the list of the collected review records; only those with a text go to the sheet."""
-        reviews_as_list = format_reviews(review_records or [])
-        if not reviews_as_list:
+    def process(self, _, reviews_as_list):
+        """``reviews_as_list`` is the list of the collected review records; only those with a text go to the sheet."""
+        reviews = format_reviews(reviews_as_list or [])
+        if not reviews:
             logging.warning("No review with a text – nothing to write")
             return
 
         try:
-            logging.info(f"{len(reviews_as_list)} reviews were passed to the Google Sheets write function")
+            logging.info(f"{len(reviews)} reviews were passed to the Google Sheets write function")
 
             results = write_to_sheets(
-                reviews_as_list,
+                reviews,
                 self.spreadsheet_id,
                 credentials_path=self.credentials_path
             )
-            
+
             if results:
                 total_written = sum(result.get('updatedRows', 0) for result in results)
-                logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews_as_list)} passed")
+                logging.info(f"Total of {total_written} reviews written to Google Sheets out of {len(reviews)} passed")
                 yield {'status': 'success', 'written_reviews': total_written}
             else:
                 logging.warning("Write to Google Sheets skipped, empty result")
@@ -1380,7 +1403,9 @@ def collect_reviews(service, data, receipts, answers, pause=0.3):
     scores = {answer['receipt_id']: answer['score'] for answer in answers if answer.get('receipt_id')}
     branches = {}
     for branch in receipts.branches:
-        if branch['replied'] and branch['conversation_id']:
+        # a reply is known from the receipt row (reply in the window of the send) or from a reply event
+        # in any window of the export
+        if branch['conversation_id'] and (branch['replied'] or branch['receipt_id'] in receipts.reply_events):
             branches.setdefault(branch['conversation_id'], branch)
     records = []
     for conversation_id, branch in branches.items():
@@ -1449,6 +1474,20 @@ def sql_literal(value):
     if isinstance(value, str):
         return "'" + sql_text(value) + "'"
     raise ValueError(f"unsupported literal {value!r}")
+
+
+def in_review_sheet(review, sheet_month=None):
+    """True for a review with a text that goes to the review sheet.
+
+    Without ``sheet_month`` every review goes (the run covers one month). With restatement the run
+    covers several months and would append every text again on each of them; then only the reviews
+    of the latest reported month go, so each text reaches the sheet once.
+    """
+    if not str(review.get('review') or '').strip():
+        return False
+    if sheet_month and (review.get('date') is None or review['date'].strftime('%Y-%m') != sheet_month):
+        return False
+    return True
 
 
 def create_reviews_table_script(table):
@@ -1650,8 +1689,14 @@ def run(argv=None):
             logging.info("Google Sheets write is off (spreadsheet_id is empty)")
             return
 
-        # Reviews with a text → Google Sheets
-        reviews_as_list = reviews | "Collect Reviews" >> beam.combiners.ToList()
+        # Reviews with a text → Google Sheets; under restatement only those of the latest reported month
+        sheet_month = months[-1] if (restate_months and months) else None
+        if sheet_month:
+            logging.info(f"Reviews of {sheet_month} go to the review sheet (the run reports {months})")
+        reviews_for_sheets = reviews | "Reviews of the reported month" >> beam.Filter(
+            lambda review: in_review_sheet(review, sheet_month)
+        )
+        reviews_as_list = reviews_for_sheets | "Collect Reviews" >> beam.combiners.ToList()
 
         sheets_result = dummy_input | "Write Reviews to Sheets" >> beam.ParDo(
             WriteReviewsToSheets(
