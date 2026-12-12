@@ -1423,6 +1423,16 @@ def review_values(record):
             record.get('review'), record.get('source')]
 
 
+def sql_text(text):
+    """A string as the inside of a BigQuery single-quoted literal.
+
+    GoogleSQL escapes with a backslash: a quote is ``\'`` (two quotes would concatenate two literals)
+    and a line break has to be ``\n`` / ``\r`` — a raw one closes the literal.
+    """
+    escapes = {'\\': '\\\\', "'": "\\'", '\n': '\\n', '\r': '\\r'}
+    return ''.join(escapes.get(char) or (f'\\u{ord(char):04x}' if ord(char) < 0x20 else char) for char in text)
+
+
 def sql_literal(value):
     """BigQuery SQL literal of None, an int, a UTC datetime or a string."""
     if value is None:
@@ -1437,7 +1447,7 @@ def sql_literal(value):
         fraction = f".{value.microsecond:06d}" if value.microsecond else ''
         return f"TIMESTAMP '{value.strftime('%Y-%m-%d %H:%M:%S')}{fraction}'"
     if isinstance(value, str):
-        return "'" + value.replace('\\', '\\\\').replace("'", "''") + "'"
+        return "'" + sql_text(value) + "'"
     raise ValueError(f"unsupported literal {value!r}")
 
 

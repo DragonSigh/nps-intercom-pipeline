@@ -171,7 +171,9 @@ def test_sql_literal():
     assert sql_literal(datetime(2026, 11, 1, 10, 10)) == "TIMESTAMP '2026-11-01 10:10:00'"
     assert sql_literal(datetime(2026, 11, 1, 10, 10, 5, 123456)) == "TIMESTAMP '2026-11-01 10:10:05.123456'"
     assert sql_literal(datetime(2026, 11, 1, 13, 10, tzinfo=timezone(timedelta(hours=3)))) == "TIMESTAMP '2026-11-01 10:10:00'"
-    assert sql_literal("it's a \\ test") == "'it''s a \\\\ test'"
+    assert sql_literal("it's a \\ test") == "'it\\'s a \\\\ test'"        # GoogleSQL escapes a quote with a backslash
+    assert sql_literal("строка 1\nстрока 2\r\nконец") == "'строка 1\\nстрока 2\\r\\nконец'"   # a raw line break closes the literal
+    assert sql_literal("a\tb") == "'a\\u0009b'" and sql_literal("x\x00y") == "'x\\u0000y'"
     with pytest.raises(ValueError):
         sql_literal([1, 2])
 
@@ -190,7 +192,7 @@ def test_replace_reviews_script_is_one_transaction_by_receipt():
     assert lines[1] == "DELETE FROM `p.d.t` WHERE receipt_id IN ('11');"
     assert lines[2].startswith('INSERT INTO `p.d.t` (conversation_id, receipt_id, user_uuid, user_external_id, user_name, '
                                'user_email, country, survey_received_at, answered_at, score, followup_kind, review, source) VALUES')
-    assert lines[3] == "('c1', '11', 'u1', NULL, 'Ann', 'a@example.com', 'RU', TIMESTAMP '2026-11-01 10:00:00', TIMESTAMP '2026-11-01 10:10:00', NULL, 'promoter', 'Great ''work''', 'survey_chat'),"
+    assert lines[3] == "('c1', '11', 'u1', NULL, 'Ann', 'a@example.com', 'RU', TIMESTAMP '2026-11-01 10:00:00', TIMESTAMP '2026-11-01 10:10:00', NULL, 'promoter', 'Great \\'work\\'', 'survey_chat'),"
     assert lines[4] == "('c1', '11', 'u1', NULL, 'Ann', 'a@example.com', 'RU', TIMESTAMP '2026-11-01 10:00:00', TIMESTAMP '2026-11-01 10:20:00', 9, 'promoter', 'Thanks', 'survey_chat');"
     with pytest.raises(ValueError):
         replace_reviews_script('p:d.t', [{'receipt_id': "11'); DROP TABLE x; --", 'review': 'x'}])
