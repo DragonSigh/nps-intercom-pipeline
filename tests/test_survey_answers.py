@@ -9,10 +9,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nps_intercom import (  # noqa: E402
-    NPS_SURVEYS, has_nps_question_columns, rows_from_archive, rows_from_csv, survey_answers,
+    NPS_SURVEYS, has_nps_question_columns, oneoff_receipt_ids, rows_from_archive, rows_from_csv, survey_answers,
+    survey_questions,
 )
 
 Q = {lang: config['nps_question'] for lang, config in NPS_SURVEYS.items()}
+Q_ONEOFF = {lang: config['oneoff_question'] for lang, config in NPS_SURVEYS.items()}
 COUNTRY = {lang: config['country_code'] for lang, config in NPS_SURVEYS.items()}
 
 
@@ -20,9 +22,10 @@ def row(receipt_id, question, answer, received_at='2026-11-03T10:23:45.123Z', **
     """Строка answer_combined: служебные колонки и по одной колонке на каждую версию вопроса трёх языков."""
     base = {'receipt_id': receipt_id, 'user_id': f'user-{receipt_id}', 'user_external_id': '', 'name': '', 'email': '',
             'received_at': received_at, 'completed_at': ''}
-    for lang, question_text in Q.items():
-        for suffix in ('', ' (2)', ' (3)'):
-            base[question_text + suffix] = ''
+    for config in NPS_SURVEYS.values():
+        for question_text in survey_questions(config):
+            base[question_text] = ''
+            base[question_text + ' (2)'] = ''
     if question:
         base[question] = answer
     base.update(extra)
@@ -101,9 +104,9 @@ def test_archive_keeps_only_rows_that_can_hold_an_answer():
     long_format = csv_bytes(['receipt_id', 'answered_at', 'question', 'response'],
                             ['r1', '2026-11-03T10:23:45.000Z', Q['RU'], '9'])
     with zipfile.ZipFile(buffer, 'w') as zf:
-        zf.writestr('csv/receipt_20261211-152055.csv', 'receipt_id,received_at,content_title\nr1,2026-11-03T10:23:45.000Z,NPS\n')
+        zf.writestr('csv/receipt_20261211-152055.csv', 'receipt_id,received_at,content_title\nr1,2026-11-03T10:23:45.000Z,NPS_JP\n')
         zf.writestr('csv/answer_20261211-152008.csv', long_format)
         zf.writestr('csv/answer_combined_20261211-152011.csv', combined)
-    rows = rows_from_archive(buffer.getvalue())
-    assert len(rows) == 2
+    rows, oneoff_ids = rows_from_archive(buffer.getvalue())
+    assert len(rows) == 2 and oneoff_ids == {'r1'}
     assert [(a['country'], a['score']) for a in survey_answers(rows)] == [('US', 3), ('RU', 9)]

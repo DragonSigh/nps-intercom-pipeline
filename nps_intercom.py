@@ -32,24 +32,34 @@ EXPORT_WINDOW_DAYS = 90
 EXPORT_POLL_ATTEMPTS = 60   # status checks per export job
 EXPORT_POLL_SECONDS = 20    # seconds between status checks
 
-# NPS survey configuration (остается той же)
+# NPS survey configuration (остается той же).
+# nps_question: the question of the series «Measure NPS® and follow-up» (June 2025 on), all published versions.
+# oneoff_question / oneoff_title: the one-off surveys NPS_ENG / NPS_RU / NPS_JP (2024 – May 2025) used another text;
+# an answer to it counts only when the receipt file names the survey (content_title = oneoff_title), so that other
+# surveys sharing the text (NPS_EarlyBirds_JP) stay out — the definition of the reference numbers.
 NPS_SURVEYS = {
     'ENG': {
         'series_name': 'Measure NPS® and follow-up_ENG',
         'survey_name_pattern': r'Q\d+ NPS Survey$',
         'nps_question': 'Thank you for choosing HEALBE! How likely is it that you would recommend HEALBE GoBe to a friend or colleague?',
+        'oneoff_question': 'How likely is it that you would recommend HEALBE GoBe to a friend or colleague',
+        'oneoff_title': 'NPS_ENG',
         'country_code': 'US'
     },
     'RU': {
         'series_name': 'Measure NPS® and follow-up_RU',
         'survey_name_pattern': r'Q\d+ NPS Survey RU$',
         'nps_question': 'Спасибо за ваш выбор HEALBE! Пожалуйста, оцените вероятность того, что вы порекомендуете наш продукт друзьям и знакомым',
+        'oneoff_question': 'Пожалуйста, оцените вероятность того, что вы порекомендуете наш продукт друзьям и знакомым:',
+        'oneoff_title': 'NPS_RU',
         'country_code': 'RU'
     },
     'JP': {
         'series_name': 'Measure NPS® and follow-up_JP',
         'survey_name_pattern': r'Q\d+ NPS Survey JP$',
         'nps_question': 'GoBeデバイスを利用いただき、ありがとうございます。友人やご家族のメンバーにGoBeをお勧めしますか？',
+        'oneoff_question': '友人やご家族のメンバーにGoBeをお勧めしますか？',
+        'oneoff_title': 'NPS_JP',
         'country_code': 'JP'
     }
 }
@@ -149,10 +159,23 @@ def extract_score(row, nps_question=None):
     return None
 
 
+def answered_question(row, questions):
+    """The first of the question texts that has an answer in the row, or None."""
+    for question in questions:
+        if extract_score(row, question) is not None:
+            return question
+    return None
+
+
+def survey_questions(config):
+    """Question texts of a language: the series question first, then the one-off survey question."""
+    return [config['nps_question']] + ([config['oneoff_question']] if config.get('oneoff_question') else [])
+
+
 def has_nps_question_columns(fieldnames):
     """True for a CSV file of the export that carries NPS question columns (``answer_combined_*.csv``)."""
     header = {name: '' for name in (fieldnames or [])}
-    return any(nps_question_columns(header, config['nps_question']) for config in NPS_SURVEYS.values())
+    return any(nps_question_columns(header, survey_questions(config)) for config in NPS_SURVEYS.values())
 
 
 def rows_from_csv(raw):
@@ -163,40 +186,67 @@ def rows_from_csv(raw):
     return list(reader)
 
 
-def rows_from_archive(content):
-    """Rows of an Intercom export archive (gzip, ZIP with CSV files, or a plain CSV) that can hold NPS answers.
+def oneoff_receipt_ids(raw):
+    """``receipt_id`` values of a receipt file of the export whose ``content_title`` is a one-off NPS survey.
 
-    The other files of the archive (receipts, events, long-format answers) are skipped by their header:
-    they cannot hold an NPS score, so no row of another file is ever counted, in any mode.
+    Other files of the export have no ``receipt_id`` + ``content_title`` columns and give an empty set.
     """
+    reader = csv.reader(io.StringIO(raw.decode('utf-8', errors='replace')))
+    header = next(reader, None) or []
+    if 'receipt_id' not in header or 'content_title' not in header:
+        return set()
+    titles = {config['oneoff_title'] for config in NPS_SURVEYS.values() if config.get('oneoff_title')}
+    id_at, title_at = header.index('receipt_id'), header.index('content_title')
+    width = max(id_at, title_at)
+    return {row[id_at] for row in reader if len(row) > width and row[title_at] in titles}
+
+
+def rows_from_archive(content):
+    """Read an Intercom export archive (gzip, ZIP with CSV files, or a plain CSV).
+
+    Returns ``(rows, oneoff_receipt_ids)``: the rows of the files that can hold NPS answers (the other
+    files — receipts, events, long-format answers — are skipped by their header, so no row of another
+    file is ever counted, in any mode) and the receipt ids of the one-off NPS surveys taken from the
+    receipt file (see ``oneoff_receipt_ids``).
+    """
+    def read(raw):
+        return rows_from_csv(raw), oneoff_receipt_ids(raw)
+
     if content[:2] == b'\x1f\x8b':
         with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
-            return rows_from_csv(gz.read())
+            return read(gz.read())
     if content[:2] == b'PK':
-        rows = []
+        rows, receipt_ids = [], set()
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
             for fname in zf.namelist():
                 if fname.endswith('.csv'):
                     with zf.open(fname) as f:
-                        rows.extend(rows_from_csv(f.read()))
-        return rows
-    return rows_from_csv(content)
+                        part_rows, part_ids = read(f.read())
+                    rows.extend(part_rows)
+                    receipt_ids |= part_ids
+        return rows, receipt_ids
+    return read(content)
 
 
-def survey_answers(data):
+def survey_answers(data, oneoff_receipt_ids=()):
     """Survey answers of all configured languages from export rows.
 
     A row counts once, for the language whose question it answers, and only when it holds an NPS score.
-    Its date is ``received_at``, the time the survey was sent; a row without it is skipped, since it
+    An answer to the one-off survey question counts only when ``oneoff_receipt_ids`` names its receipt:
+    other surveys share that question text. The series question needs no such proof.
+    The date is ``received_at``, the time the survey was sent; a row without it is skipped, since it
     cannot be assigned to a month. Rows are deduplicated by ``receipt_id``: the windows of a long date
     range and their boundaries can both carry the same answer.
     """
     answers, seen = [], set()
+    oneoff_receipts = frozenset(oneoff_receipt_ids or ())
     has_series = any('series_name' in row for row in data)
     has_survey_name = any('survey_name' in row for row in data)
     for lang_code, config in NPS_SURVEYS.items():
         pattern = re.compile(config['survey_name_pattern'])
-        found = undated = 0
+        oneoff_question = config.get('oneoff_question')
+        questions = survey_questions(config)
+        found = undated = unnamed = 0
         for row in data:
             # Filter by series and survey name when the export carries these columns (current exports do not)
             if has_series and row.get('series_name', '') != config['series_name']:
@@ -204,11 +254,14 @@ def survey_answers(data):
             if has_survey_name and not pattern.match(str(row.get('survey_name', ''))):
                 continue
 
-            score = extract_score(row, config.get('nps_question'))
-            if score is None:
+            question = answered_question(row, questions)
+            if question is None:
                 continue
-
             receipt_id = (row.get('receipt_id') or '').strip()
+            if question == oneoff_question and receipt_id not in oneoff_receipts:
+                unnamed += 1
+                continue
+            score = extract_score(row, question)
             if receipt_id:
                 if receipt_id in seen:
                     continue
@@ -230,7 +283,8 @@ def survey_answers(data):
                 'review': None,
                 'source': 'survey',
             })
-        logging.info(f"{lang_code}: {found} survey answers; rows without received_at skipped: {undated}")
+        logging.info(f"{lang_code}: {found} survey answers; rows without received_at skipped: {undated}; "
+                     f"one-off answers without a named receipt skipped: {unnamed}")
     return answers
 
 
@@ -532,12 +586,13 @@ class IntercomService:
         )
 
     def download_export_results(self, download_url):
-        """Download Intercom export and return the rows that can hold NPS answers.
+        """Download Intercom export and return ``(rows, oneoff_receipt_ids)``.
 
         Supports GZIP-compressed CSV, ZIP archives with one or more CSVs and
         plain CSV payloads. Uses only the Python standard library, avoiding
         pandas to stay compatible with Apache Beam environments. Only the CSV
-        files with NPS question columns are kept (see rows_from_archive).
+        files with NPS question columns and the receipt file are kept
+        (see rows_from_archive).
         """
         download_headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -554,7 +609,8 @@ class IntercomService:
             raise IntercomExportError(f"Error processing Intercom export file: {e}") from e
 
     def export_window(self, window_start, window_end):
-        """Rows of one export job for [window_start, window_end]; a window without data gives an empty list."""
+        """Rows of one export job for [window_start, window_end] and the receipt ids of the one-off
+        surveys; a window without data gives an empty list."""
         logging.info(f"Creating export job for data from {window_start} to {window_end}...")
 
         job_id = self.create_export_job(window_start, window_end)
@@ -573,13 +629,14 @@ class IntercomService:
                     raise IntercomExportError("Error: 'download_url' is missing in the export job response")
 
                 logging.info("Downloading and processing data...")
-                rows = self.download_export_results(download_url)
-                logging.info(f"Loaded {len(rows)} rows with NPS question columns")
-                return rows
+                rows, oneoff_receipt_ids = self.download_export_results(download_url)
+                logging.info(f"Loaded {len(rows)} rows with NPS question columns, "
+                             f"{len(oneoff_receipt_ids)} receipts of the one-off surveys")
+                return rows, oneoff_receipt_ids
 
             if state == 'no_data':
                 logging.warning(f"Export job {job_id}: no data for {window_start} .. {window_end}")
-                return []
+                return [], set()
 
             if state in ('failed', 'canceled'):
                 raise IntercomExportError(f"Export job {job_id} {state}: {status_info.get('message', 'unspecified')}")
@@ -591,17 +648,20 @@ class IntercomService:
         )
 
     def get_nps_data(self, start_date, end_date):
-        """Rows of the Intercom content data export for the half-open range [start_date, end_date).
+        """Rows of the Intercom content data export for the half-open range [start_date, end_date) and
+        the receipt ids of the one-off surveys: ``(rows, oneoff_receipt_ids)``.
 
         One export job covers at most 90 days, so a longer range is fetched window by window — one
-        job at a time — and the rows are merged.
+        job at a time — and the parts are merged.
         """
-        rows = []
+        rows, oneoff_receipt_ids = [], set()
         windows = split_into_windows(start_date, end_date)
         for number, (window_start, window_end) in enumerate(windows, 1):
             logging.info(f"Export window {number}/{len(windows)}: {window_start} .. {window_end}")
-            rows.extend(self.export_window(window_start, window_end))
-        return rows
+            part_rows, part_ids = self.export_window(window_start, window_end)
+            rows.extend(part_rows)
+            oneoff_receipt_ids |= part_ids
+        return rows, oneoff_receipt_ids
 
     def get_nps_chat_reviews(self, start_date, end_date):
         """Fetches user replies to NPS follow-up chats for the given period.
@@ -755,7 +815,7 @@ class FetchIntercomData(beam.DoFn):
     """DoFn that fetches the Intercom export and emits survey answers grouped by country.
 
     Only rows with an NPS score reach the output (survey_answers); rows of the other export files are
-    dropped when the archive is read.
+    dropped when the archive is read, except for the receipt ids of the one-off surveys.
     """
 
     def __init__(self, api_key, start_date, end_date):
@@ -765,15 +825,16 @@ class FetchIntercomData(beam.DoFn):
 
     def process(self, _):
         intercom_service = IntercomService(self.api_key)
-        data = intercom_service.get_nps_data(self.start_date, self.end_date)
+        data, oneoff_receipt_ids = intercom_service.get_nps_data(self.start_date, self.end_date)
 
         if not data:
             logging.warning("The Intercom export has no rows with NPS question columns")
             return
 
-        logging.info(f"Loaded {len(data)} rows with NPS question columns")
+        logging.info(f"Loaded {len(data)} rows with NPS question columns, "
+                     f"{len(oneoff_receipt_ids)} receipts of the one-off surveys")
 
-        for country_code, results in group_by_country(survey_answers(data)).items():
+        for country_code, results in group_by_country(survey_answers(data, oneoff_receipt_ids)).items():
             yield {
                 'region': country_code,
                 'results': results

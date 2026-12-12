@@ -42,7 +42,8 @@ except ModuleNotFoundError:  # the check never touches Google Sheets; a local in
     sys.modules.update(stubs)
 
 from nps_intercom import (  # noqa: E402
-    CalculateNPS, NPS_SURVEYS, group_by_country, period_selection, split_into_windows, survey_answers,
+    CalculateNPS, NPS_SURVEYS, group_by_country, oneoff_receipt_ids, period_selection, rows_from_csv,
+    split_into_windows, survey_answers,
 )
 
 LOCALE_TO_COUNTRY = {'RU': 'RU', 'EN': 'US', 'JP': 'JP'}
@@ -59,17 +60,20 @@ def csv_files(path: Path) -> list[Path]:
     return nested
 
 
-def read_rows(paths: list[Path]) -> list[dict]:
-    from nps_intercom import rows_from_csv
-    rows, files = [], Counter()
+def read_rows(paths: list[Path]) -> tuple[list[dict], set[str]]:
+    """What IntercomService.download_export_results returns for the files: answer rows and the receipt
+    ids of the one-off surveys (from the receipt files)."""
+    rows, receipt_ids, files = [], set(), Counter()
     for path in paths:
-        part = rows_from_csv(path.read_bytes())
-        if part:
+        raw = path.read_bytes()
+        part, part_ids = rows_from_csv(raw), oneoff_receipt_ids(raw)
+        if part or part_ids:
             files[path.parent.parent.name if path.parent.name == 'csv' else path.parent.name] += 1
         rows.extend(part)
+        receipt_ids |= part_ids
     for name, count in sorted(files.items()):
-        print(f"rows with NPS question columns: {name}: {count} file(s)")
-    return rows
+        print(f"files with answer rows or one-off receipts: {name}: {count}")
+    return rows, receipt_ids
 
 
 def run_logic(answers: list[dict], period_type: str, run_period: str | None, months: list[str] | None) -> list[dict]:
@@ -122,10 +126,10 @@ def main(argv: list[str]) -> int:
     print(f"range {args.start}..{args.end}; export windows for Dataflow: {split_into_windows(args.start, args.end)}")
     print(f"mode: {'debug, no period filter' if args.debug else 'monthly job, period ' + str(run_period) if run_period else 'date range, months ' + str(months)}")
     print(f"CSV files on disk: {len(files)} from {len(args.export)} export path(s)")
-    rows = read_rows(files)
-    print(f"rows with NPS question columns: {len(rows)}")
+    rows, oneoff_receipt_ids = read_rows(files)
+    print(f"rows with NPS question columns: {len(rows)}; receipts of the one-off surveys: {len(oneoff_receipt_ids)}")
 
-    answers = survey_answers(rows)
+    answers = survey_answers(rows, oneoff_receipt_ids)
     print(f"survey answers with a score and received_at: {len(answers)}")
     outside = sorted({a['date'].strftime('%Y-%m') for a in answers} - set(months or [])) if months else []
     result = run_logic(answers, args.period_type, run_period, months)
