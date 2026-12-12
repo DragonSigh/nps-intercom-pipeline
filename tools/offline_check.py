@@ -80,9 +80,8 @@ def run_logic(answers: list[dict], period_type: str, run_period: str | None, mon
     """What run() computes after FetchIntercomData: CalculateNPS per country → rows for BigQuery."""
     out = []
     for region, results in group_by_country(answers).items():
-        for kind, payload in CalculateNPS(period_type, run_period, months).process({'region': region, 'results': results}):
-            if kind == 'nps':
-                out.append(payload._asdict())
+        for payload in CalculateNPS(period_type, run_period, months).process({'region': region, 'results': results}):
+            out.append(payload._asdict())
     return sorted(out, key=lambda r: (r['month'], r['country']))
 
 

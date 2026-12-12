@@ -104,9 +104,10 @@ def test_archive_keeps_only_rows_that_can_hold_an_answer():
     long_format = csv_bytes(['receipt_id', 'answered_at', 'question', 'response'],
                             ['r1', '2026-11-03T10:23:45.000Z', Q['RU'], '9'])
     with zipfile.ZipFile(buffer, 'w') as zf:
-        zf.writestr('csv/receipt_20261211-152055.csv', 'receipt_id,received_at,content_title\nr1,2026-11-03T10:23:45.000Z,NPS_JP\n')
+        zf.writestr('csv/receipt_20261211-152055.csv',
+                    'receipt_id,received_at,content_title,series_title\nr1,2026-11-03T10:23:45.000Z,NPS_JP,\n')
         zf.writestr('csv/answer_20261211-152008.csv', long_format)
         zf.writestr('csv/answer_combined_20261211-152011.csv', combined)
-    rows, oneoff_ids = rows_from_archive(buffer.getvalue())
-    assert len(rows) == 2 and oneoff_ids == {'r1'}
+    rows, receipts = rows_from_archive(buffer.getvalue())
+    assert len(rows) == 2 and receipts.found and receipts.oneoff == {'r1'}
     assert [(a['country'], a['score']) for a in survey_answers(rows)] == [('US', 3), ('RU', 9)]

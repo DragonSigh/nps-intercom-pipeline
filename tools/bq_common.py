@@ -92,6 +92,30 @@ class BigQuery:
             raise SystemExit(f"BigQuery job {reference['jobId']} failed: {error.get('reason')} {error.get('message')}")
         return job
 
+    def load_ndjson(self, table: str, data: bytes, schema: dict, write_disposition: str = "WRITE_APPEND", job_id: str | None = None) -> dict:
+        """Load newline-delimited JSON into the table with the given schema; returns the finished job."""
+        reference = self.split(table)
+        boundary = "nps-reviews-" + hashlib.sha256(data).hexdigest()[:16]
+        metadata = {"configuration": {"load": {
+            "destinationTable": reference, "sourceFormat": "NEWLINE_DELIMITED_JSON", "autodetect": False,
+            "writeDisposition": write_disposition, "schema": schema}},
+            "jobReference": {"projectId": self.project, "jobId": job_id or f"nps_reviews_load_{int(time.time())}"}}
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+                + json.dumps(metadata).encode()
+                + f"\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+                + data + f"\r\n--{boundary}--\r\n".encode())
+        response = requests.post(
+            f"https://bigquery.googleapis.com/upload/bigquery/v2/projects/{self.project}/jobs?uploadType=multipart",
+            headers={"Authorization": f"Bearer {self._token}", "Content-Type": f"multipart/related; boundary={boundary}"},
+            data=body, timeout=self.timeout)
+        if response.status_code >= 400:
+            try:
+                message = response.json()["error"]["message"]
+            except Exception:
+                message = response.text[:400]
+            raise SystemExit(f"BigQuery load into {table} -> HTTP {response.status_code}: {message[:500]}")
+        return self.wait_job(response.json())
+
     def dry_run(self, sql: str, max_bytes: str = "0") -> dict:
         return self._call("POST", f"/projects/{self.project}/queries", {
             "kind": "bigquery#queryRequest", "query": sql, "useLegacySql": False, "timeoutMs": 60000,

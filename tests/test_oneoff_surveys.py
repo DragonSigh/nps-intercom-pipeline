@@ -10,7 +10,8 @@ from test_survey_answers import Q, Q_ONEOFF, row  # noqa: E402
 
 
 def receipt_csv(*records):
-    header = "receipt_id,content_title,received_at\n"
+    """receipt_*.csv of the export; records are (receipt_id, content_title, series_title, first_answer)."""
+    header = "receipt_id,content_title,series_title,first_answer\n"
     return (header + "".join(",".join(record) + "\n" for record in records)).encode()
 
 
@@ -36,8 +37,8 @@ def test_a_series_answer_wins_over_an_oneoff_cell_in_the_same_row():
 def test_oneoff_receipt_ids_come_from_the_receipt_file_only():
     titles = {config['oneoff_title'] for config in NPS_SURVEYS.values()}
     assert titles == {'NPS_ENG', 'NPS_RU', 'NPS_JP'}
-    content = receipt_csv(('r1', 'NPS_RU', '2025-03-05T10:00:00.000Z'), ('r2', 'NPS_EarlyBirds_JP', '2025-09-24T10:00:00.000Z'),
-                          ('r3', 'NPS_JP', '2025-03-05T10:00:00.000Z'), ('r4', 'Measure NPS', '2026-01-05T10:00:00.000Z'))
+    content = receipt_csv(('r1', 'NPS_RU', '', ''), ('r2', 'NPS_EarlyBirds_JP', '', ''),
+                          ('r3', 'NPS_JP', '', ''), ('r4', 'Thank promoters RU (Q1)', 'Measure NPS® and follow-up_RU', ''))
     assert oneoff_receipt_ids(content) == {'r1', 'r3'}
     assert oneoff_receipt_ids(b'receipt_id,received_at\nr1,2025-03-05T10:00:00.000Z\n') == set()
     assert oneoff_receipt_ids(b'') == set()
