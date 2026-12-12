@@ -80,6 +80,27 @@
       ]
     },
     {
+      "name": "reviews_table",
+      "label": "Reviews Table",
+      "helpText": "BigQuery table for the free-form answers (project:dataset.table): replies to the NPS follow-up chats and the texts written into the one-off surveys. The rows of the collected receipts are replaced in one transaction. Leave empty to not write them.",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "regexes": [
+        "^[a-zA-Z0-9_-]+:[a-zA-Z0-9_]+\\.[a-zA-Z0-9_]+$"
+      ]
+    },
+    {
+      "name": "restate_months",
+      "label": "Restate Months",
+      "helpText": "Regular monthly job only (no start_date/end_date): also recompute this many months before the reported one and rewrite all of them in the target table in one transaction, so late answers get in and a rerun leaves no duplicates. 0 = off: the reported month is appended, as before. Recommended value: 3.",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "defaultValue": "0",
+      "regexes": [
+        "^(0|[1-9]|1[0-2])$"
+      ]
+    },
+    {
       "name": "credentials_path",
       "label": "Credentials Path",
       "helpText": "Path to service account credentials for Google Sheets",

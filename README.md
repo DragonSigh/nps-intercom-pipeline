@@ -2,8 +2,9 @@
 
 Deployable Flex-Template that exports Net Promoter Score (NPS) survey responses from Intercom, aggregates metrics and writes the results to:
 
-- **BigQuery**: aggregated NPS per month & survey language (rows are appended)
-- **Google Sheets** (optional): reviews
+- **BigQuery**: aggregated NPS per month & survey language (rows are appended, or rewritten together with the previous months in restatement mode)
+- **BigQuery** (optional): free-form answers — replies to the NPS follow-up chats and the texts written into the one-off surveys
+- **Google Sheets** (optional): the same free-form answers, rows with a text only
 
 ---
 
@@ -45,7 +46,29 @@ python nps_intercom.py \
 
 When both `--start_date` and `--end_date` are given, every **whole month** of the half-open range `[start_date, end_date)` is reported — no `--debug=true` needed. Dates are UTC. A month that the range cuts (a mid-month `start_date` or `end_date`) is not reported, so a range never writes a partial month next to the full one of the monthly job. Intercom exports at most 90 days per job, so a longer range is fetched in consecutive windows (one export job at a time) and the answers are merged before the calculation.
 
-Leave `--spreadsheet_id` empty to skip Google Sheets; `--fetch_chat_reviews=false` skips the conversation search. Both are off in the example above: the run only reads the export and writes BigQuery.
+Leave `--spreadsheet_id` empty to skip Google Sheets; `--fetch_chat_reviews=false` skips the follow-up chats. Both are off in the example above: the run only reads the export and writes BigQuery.
+
+### Restatement of the previous months (late answers)
+
+```bash
+python nps_intercom.py \
+  --api_key=YOUR_INTERCOM_API_KEY \
+  --target_table=project:dataset.nps \
+  --restate_months=3
+```
+
+`--restate_months=N` (regular monthly job only) reports the last month and the N months before it and rewrites all of them in the target table in one transaction (`DELETE` + `INSERT`), so late answers — given after the end of the month of their survey — get in with the following runs, and a rerun leaves no duplicates. The export then runs from the first day of the earliest of these months to today. Default is `0` (off): the scheduled job keeps appending the reported month only.
+
+### Free-form answers
+
+```bash
+python nps_intercom.py \
+  --api_key=YOUR_INTERCOM_API_KEY \
+  --target_table=project:dataset.nps \
+  --reviews_table=project:dataset.nps_reviews
+```
+
+With `--reviews_table` the free-form answers go to a BigQuery table: every reply the contact wrote in a follow-up chat of the series (the chat is found by the `conversation_id` of the branch receipt, one request per replied branch) and every text written into the one-off surveys of 2024–2025 (the text is in the export itself). Each record carries the language of the survey, the time the survey was sent, the time of the reply, the score of that survey (NULL when the survey is not found), the branch kind read from the first message of the chat, the text and the conversation id. The rows of the collected receipts are replaced in one transaction. `tools/backfill_reviews.py` collects the whole history from exports on disk.
 
 ### Debug mode (aggregate every period of the export, no period filter)
 
@@ -77,6 +100,8 @@ make build push template          # with a local Docker
 make cloud-build template-only    # without Docker: Cloud Build (kaniko) pushes the image, then the template file
 ```
 
+After the export is parsed, the pipeline compares the NPS survey receipts that have an answer event with the answers it counted; when answers are missing or a survey row carries an NPS-like value outside the configured question columns (a re-issued question text), it writes a warning with the counters and the column names into the log — and keeps running. A new question text then goes into `NPS_SURVEYS`.
+
 `make template-only` rewrites the Flex Template file from `IMAGE` and `metadata.json`; keep a copy of the previous template next to it and never overwrite an existing image tag.
 
 ## 5 Backfill tools (BigQuery)
@@ -90,6 +115,10 @@ python tools/bq_backup_table.py --source healbe-1071:backend.nps_metrics \
 python tools/bq_replace_rows.py --target healbe-1071:backend.nps_metrics \
   --draft healbe-1071:staging.nps_backfill_YYYYMM_YYYYMM --from 2025-06 --to 2026-11 \
   --backup healbe-1071:staging.nps_metrics_backup_YYYYMMDD [--execute]
+
+# free-form answers of all exports on disk into a BigQuery table
+python tools/backfill_reviews.py --export /path/to/export_root --env-file /path/to/.env \
+  --out reviews.ndjson --table project:staging.nps_reviews
 ```
 
 Both use the access token of the active gcloud account; a dry run of the DML is also the check that the account
@@ -115,6 +144,8 @@ Runs the parsing and the aggregation of the pipeline on CSV files of Intercom ex
 | promoters   | INTEGER | Responses with score 9-10                   |
 | neutral     | INTEGER | Responses with score 7-8                    |
 | detractors  | INTEGER | Responses with score 0-6                    |
+
+The reviews table (`--reviews_table`): `conversation_id`, `receipt_id`, `user_uuid` (Intercom contact id), `user_external_id` (user id from the survey receipt), `user_name`, `user_email`, `country` (survey language), `survey_received_at` TIMESTAMP, `answered_at` TIMESTAMP, `score` INTEGER (nullable), `followup_kind` (promoter / neutral / detractor, nullable), `review` (text), `source` (`survey_chat` / `survey_text`).
 
 ---
 

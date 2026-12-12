@@ -1,9 +1,9 @@
 # Cloud Build for machines without a local Docker: the kaniko builder builds the Dataflow Flex Template
 # image and pushes it to GCR (the regular docker builder fails on the dataflow-templates-base image).
-#   gcloud builds submit . --config=cloudbuild.yaml --substitutions=_IMAGE=gcr.io/healbe-1071/nps-intercom-pipeline:1.2.1,_PROJECT_ID=healbe-1071
+#   gcloud builds submit . --config=cloudbuild.yaml --substitutions=_IMAGE=gcr.io/healbe-1071/nps-intercom-pipeline:1.2.2,_PROJECT_ID=healbe-1071
 substitutions:
   _PROJECT_ID: healbe-1071
-  _IMAGE: gcr.io/healbe-1071/nps-intercom-pipeline:1.2.1
+  _IMAGE: gcr.io/healbe-1071/nps-intercom-pipeline:1.2.2
 steps:
 - name: 'gcr.io/kaniko-project/executor:v1.23.2'
   args: ['--destination=${_IMAGE}',

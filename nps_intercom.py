@@ -9,7 +9,7 @@ import gzip
 import zipfile
 import re
 import os
-import json
+import html
 from datetime import datetime, date, timedelta, timezone
 
 import csv
@@ -37,6 +37,7 @@ EXPORT_POLL_SECONDS = 20    # seconds between status checks
 # oneoff_question / oneoff_title: the one-off surveys NPS_ENG / NPS_RU / NPS_JP (2024 – May 2025) used another text;
 # an answer to it counts only when the receipt file names the survey (content_title = oneoff_title), so that other
 # surveys sharing the text (NPS_EarlyBirds_JP) stay out — the definition of the reference numbers.
+# oneoff_text_question: the free-text question of the same one-off surveys (the series has none).
 NPS_SURVEYS = {
     'ENG': {
         'series_name': 'Measure NPS® and follow-up_ENG',
@@ -44,6 +45,7 @@ NPS_SURVEYS = {
         'nps_question': 'Thank you for choosing HEALBE! How likely is it that you would recommend HEALBE GoBe to a friend or colleague?',
         'oneoff_question': 'How likely is it that you would recommend HEALBE GoBe to a friend or colleague',
         'oneoff_title': 'NPS_ENG',
+        'oneoff_text_question': 'If you have something to share about your GoBe experience, please feel free',
         'country_code': 'US'
     },
     'RU': {
@@ -52,6 +54,7 @@ NPS_SURVEYS = {
         'nps_question': 'Спасибо за ваш выбор HEALBE! Пожалуйста, оцените вероятность того, что вы порекомендуете наш продукт друзьям и знакомым',
         'oneoff_question': 'Пожалуйста, оцените вероятность того, что вы порекомендуете наш продукт друзьям и знакомым:',
         'oneoff_title': 'NPS_RU',
+        'oneoff_text_question': 'Если Вам есть чем поделиться о своем опыте использования GoBe, мы будем рады обратной связи!',
         'country_code': 'RU'
     },
     'JP': {
@@ -60,6 +63,7 @@ NPS_SURVEYS = {
         'nps_question': 'GoBeデバイスを利用いただき、ありがとうございます。友人やご家族のメンバーにGoBeをお勧めしますか？',
         'oneoff_question': '友人やご家族のメンバーにGoBeをお勧めしますか？',
         'oneoff_title': 'NPS_JP',
+        'oneoff_text_question': 'GoBeのご利用の体験について共有したいご意見などがございましたら、是非ともお聞かせください。',
         'country_code': 'JP'
     }
 }
@@ -96,17 +100,6 @@ NPS_CHAT_PATTERNS = {
         'detractor': r'ご期待に添えずご満足いただけなかった',
     },
 }
-
-# Mapping from category to a representative numeric score so that downstream
-# logic expecting an integer score can continue to work. These values are *not*
-# included in the official NPS calculation – CalculateNPS excludes chat-sourced
-# scores – but they remain useful for filtering/export.
-CHAT_CATEGORY_SCORE = {
-    'promoter': 10,
-    'neutral': 8,
-    'detractor': 6,
-}
-
 
 def nps_question_columns(row, nps_question):
     """Columns of an export row that hold the answer to the NPS question.
@@ -186,60 +179,154 @@ def rows_from_csv(raw):
     return list(reader)
 
 
-def oneoff_receipt_ids(raw):
-    """``receipt_id`` values of a receipt file of the export whose ``content_title`` is a one-off NPS survey.
+BRANCH_KINDS = {
+    'Thank promoters': 'promoter',
+    'Understand critics': 'detractor',
+    'Understand passives': 'neutral',
+}
 
-    Other files of the export have no ``receipt_id`` + ``content_title`` columns and give an empty set.
+# Columns of the export that never hold an answer
+SERVICE_COLUMNS = frozenset({
+    'receipt_id', 'user_id', 'user_external_id', 'name', 'email', 'company_id', 'company_external_id',
+    'created_via', 'received_at', 'completed_at',
+})
+
+
+def branch_kind(title):
+    """promoter / neutral / detractor for the title of a follow-up branch message, else None."""
+    for start, kind in BRANCH_KINDS.items():
+        if (title or '').strip().startswith(start):
+            return kind
+    return None
+
+
+class ReceiptIndex:
+    """What the receipt file of an export tells about the NPS surveys; ``found`` is False without the file.
+
+    oneoff:   receipt ids of the one-off surveys (NPS_ENG / NPS_RU / NPS_JP)
+    surveys:  language -> {receipt_id: receipt} — the NPS survey receipts of the series and of the one-off
+              surveys, each with user_id, user_external_id, name, email, received_at and answered
+              (the receipt has an answer event)
+    branches: receipts of the follow-up branch messages of the series — the chats that carry the
+              free-form answers: receipt_id, conversation_id, user, received_at, language, kind, replied
     """
-    reader = csv.reader(io.StringIO(raw.decode('utf-8', errors='replace')))
-    header = next(reader, None) or []
-    if 'receipt_id' not in header or 'content_title' not in header:
-        return set()
-    titles = {config['oneoff_title'] for config in NPS_SURVEYS.values() if config.get('oneoff_title')}
-    id_at, title_at = header.index('receipt_id'), header.index('content_title')
-    width = max(id_at, title_at)
-    return {row[id_at] for row in reader if len(row) > width and row[title_at] in titles}
+
+    def __init__(self):
+        self.found = False
+        self.oneoff = set()
+        self.surveys = {lang: {} for lang in NPS_SURVEYS}
+        self.branches = []
+
+    def merge(self, other):
+        """Add the receipts of another export window."""
+        self.found = self.found or other.found
+        self.oneoff |= other.oneoff
+        for lang, surveys in other.surveys.items():
+            self.surveys[lang].update(surveys)
+        self.branches.extend(other.branches)
+        return self
+
+
+def receipt_index_from_csv(raw):
+    """Read the receipt file of an Intercom export into a ReceiptIndex (not found → empty index)."""
+    reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
+    fields = reader.fieldnames or []
+    if not all(name in fields for name in ('receipt_id', 'content_title', 'series_title')):
+        return ReceiptIndex()
+    index = ReceiptIndex()
+    index.found = True
+    series_lang = {config['series_name']: lang for lang, config in NPS_SURVEYS.items()}
+    oneoff_lang = {config['oneoff_title']: lang for lang, config in NPS_SURVEYS.items() if config.get('oneoff_title')}
+    patterns = {lang: re.compile(config['survey_name_pattern']) for lang, config in NPS_SURVEYS.items()}
+
+    def value(row, name):
+        v = (row.get(name) or '').strip()
+        return v or None
+
+    for row in reader:
+        title = (row.get('content_title') or '').strip()
+        series_title = (row.get('series_title') or '').strip()
+        lang = series_lang.get(series_title) or oneoff_lang.get(title)
+        receipt_id = value(row, 'receipt_id')
+        if lang is None or not receipt_id:
+            continue
+        answered = bool(value(row, 'first_answer'))
+        if title in oneoff_lang or patterns[lang].match(title):
+            if title in oneoff_lang:
+                index.oneoff.add(receipt_id)
+            index.surveys[lang][receipt_id] = {
+                'receipt_id': receipt_id,
+                'user_id': value(row, 'user_id'),
+                'user_external_id': value(row, 'user_external_id'),
+                'name': value(row, 'name'),
+                'email': value(row, 'email'),
+                'received_at': value(row, 'received_at'),
+                'answered': answered,
+            }
+            continue
+        kind = branch_kind(title)
+        if kind and series_title in series_lang:
+            index.branches.append({
+                'receipt_id': receipt_id,
+                'conversation_id': value(row, 'conversation_id'),
+                'user_id': value(row, 'user_id'),
+                'user_external_id': value(row, 'user_external_id'),
+                'name': value(row, 'name'),
+                'email': value(row, 'email'),
+                'received_at': value(row, 'received_at'),
+                'language': lang,
+                'country': NPS_SURVEYS[lang]['country_code'],
+                'kind': kind,
+                'title': title,
+                'replied': bool(value(row, 'first_reply')),
+            })
+    return index
+
+
+def oneoff_receipt_ids(raw):
+    """``receipt_id`` values of a receipt file of the export whose ``content_title`` is a one-off NPS survey."""
+    return receipt_index_from_csv(raw).oneoff
 
 
 def rows_from_archive(content):
     """Read an Intercom export archive (gzip, ZIP with CSV files, or a plain CSV).
 
-    Returns ``(rows, oneoff_receipt_ids)``: the rows of the files that can hold NPS answers (the other
-    files — receipts, events, long-format answers — are skipped by their header, so no row of another
-    file is ever counted, in any mode) and the receipt ids of the one-off NPS surveys taken from the
-    receipt file (see ``oneoff_receipt_ids``).
+    Returns ``(rows, receipts)``: the rows of the files that can hold NPS answers (the other files —
+    events, long-format answers — are skipped by their header, so no row of another file is ever
+    counted, in any mode) and the ReceiptIndex built from the receipt file.
     """
     def read(raw):
-        return rows_from_csv(raw), oneoff_receipt_ids(raw)
+        return rows_from_csv(raw), receipt_index_from_csv(raw)
 
     if content[:2] == b'\x1f\x8b':
         with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
             return read(gz.read())
     if content[:2] == b'PK':
-        rows, receipt_ids = [], set()
+        rows, receipts = [], ReceiptIndex()
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
             for fname in zf.namelist():
                 if fname.endswith('.csv'):
                     with zf.open(fname) as f:
-                        part_rows, part_ids = read(f.read())
+                        part_rows, part_receipts = read(f.read())
                     rows.extend(part_rows)
-                    receipt_ids |= part_ids
-        return rows, receipt_ids
+                    receipts.merge(part_receipts)
+        return rows, receipts
     return read(content)
 
 
-def survey_answers(data, oneoff_receipt_ids=()):
+def survey_answers(data, receipts=None):
     """Survey answers of all configured languages from export rows.
 
     A row counts once, for the language whose question it answers, and only when it holds an NPS score.
-    An answer to the one-off survey question counts only when ``oneoff_receipt_ids`` names its receipt:
-    other surveys share that question text. The series question needs no such proof.
+    An answer to the one-off survey question counts only when the ReceiptIndex names its receipt
+    (``receipts.oneoff``; a plain set of receipt ids is accepted too): other surveys share that
+    question text. The series question needs no such proof.
     The date is ``received_at``, the time the survey was sent; a row without it is skipped, since it
     cannot be assigned to a month. Rows are deduplicated by ``receipt_id``: the windows of a long date
     range and their boundaries can both carry the same answer.
     """
     answers, seen = [], set()
-    oneoff_receipts = frozenset(oneoff_receipt_ids or ())
+    oneoff_receipts = receipts.oneoff if isinstance(receipts, ReceiptIndex) else frozenset(receipts or ())
     has_series = any('series_name' in row for row in data)
     has_survey_name = any('survey_name' in row for row in data)
     for lang_code, config in NPS_SURVEYS.items():
@@ -282,10 +369,73 @@ def survey_answers(data, oneoff_receipt_ids=()):
                 'score': score,
                 'review': None,
                 'source': 'survey',
+                'receipt_id': receipt_id or None,
             })
         logging.info(f"{lang_code}: {found} survey answers; rows without received_at skipped: {undated}; "
                      f"one-off answers without a named receipt skipped: {unnamed}")
     return answers
+
+
+def is_question_column(column):
+    """True for a column that is one of the configured question texts, with or without a version suffix."""
+    for config in NPS_SURVEYS.values():
+        for question in survey_questions(config):
+            if column == question or column.startswith(question + ' ('):
+                return True
+    return False
+
+
+def looks_like_score(value):
+    """True for a cell that holds an NPS answer: an integer 0..10, alone or followed by a label."""
+    if not isinstance(value, str):
+        return False
+    m = re.match(r'\s*(\d{1,2})\b', value)
+    return bool(m) and 0 <= int(m.group(1)) <= 10
+
+
+def unnoticed_answers(data, answers, receipts):
+    """Answers of NPS survey receipts that the configured question texts did not catch.
+
+    Works only when the export carries a receipt file (``receipts.found``); otherwise returns [].
+    Per language it compares the survey receipts that have an answer event with the answers counted,
+    and lists the columns of the survey rows without a counted answer that hold an NPS-like value
+    outside the configured question columns — the sign of a re-issued question text. A language is
+    reported when answers are missing beyond a small tolerance or such columns exist. The result is
+    for a warning in the log only.
+    """
+    if not isinstance(receipts, ReceiptIndex) or not receipts.found:
+        return []
+    counted = {}
+    for answer in answers:
+        if answer.get('receipt_id'):
+            counted[answer['receipt_id']] = answer
+    problems = []
+    for lang, config in NPS_SURVEYS.items():
+        surveys = receipts.surveys[lang]
+        answered = [rid for rid, receipt in surveys.items() if receipt['answered']]
+        missing = [rid for rid in answered if rid not in counted]
+        suspicious = {}
+        for row in data:
+            if (row.get('receipt_id') or '').strip() not in surveys:
+                continue
+            if (row.get('receipt_id') or '').strip() in counted:
+                continue   # the row has a counted answer: nothing lost on it
+            for column, value in row.items():
+                if column is None or column in SERVICE_COLUMNS or is_question_column(column):
+                    continue
+                if looks_like_score(value):
+                    suspicious[column] = suspicious.get(column, 0) + 1
+        tolerance = max(2, len(answered) // 200)
+        if len(missing) > tolerance or suspicious:
+            problems.append({
+                'language': lang,
+                'country': config['country_code'],
+                'survey_receipts_answered': len(answered),
+                'answers_counted': len(answered) - len(missing),
+                'answers_missing': len(missing),
+                'suspicious_columns': suspicious,
+            })
+    return problems
 
 
 def group_by_country(answers):
@@ -371,13 +521,16 @@ def nps_rows(results, period_type='monthly', run_period=None, months=None):
 
 
 def format_reviews(results):
-    """Rows for the review sheet: answers and chat replies that have a score or a text."""
+    """Rows for the review sheet: replies that carry a text.
+
+    An answer without a text (a bare NPS score) does not go to the sheet; it counts in BigQuery only.
+    """
     reviews = []
     for result in results:
         date_obj = result.get('date')
-        score = result.get('score')
-        if date_obj is None or not (result.get('review') or score is not None):
+        if date_obj is None or not str(result.get('review') or '').strip():
             continue
+        score = result.get('score')
         year = date_obj.year
         quarter = (date_obj.month - 1) // 3 + 1
         reviews.append(beam.Row(
@@ -608,6 +761,18 @@ class IntercomService:
         except Exception as e:
             raise IntercomExportError(f"Error processing Intercom export file: {e}") from e
 
+    def get_conversation(self, conversation_id):
+        """One conversation of the workspace (``GET /conversations/{id}``); None when it no longer exists."""
+        response = self._make_request_with_retry('GET', f"{self.base_url}/conversations/{conversation_id}",
+                                                 headers=self.headers)
+        if response.status_code == 200:
+            return response.json()
+        if response.status_code == 404:
+            logging.warning(f"Conversation {conversation_id} is not available (HTTP 404)")
+            return None
+        raise IntercomExportError(f"Cannot read conversation {conversation_id}: "
+                                  f"HTTP {response.status_code} {response.text[:300]}")
+
     def export_window(self, window_start, window_end):
         """Rows of one export job for [window_start, window_end] and the receipt ids of the one-off
         surveys; a window without data gives an empty list."""
@@ -629,14 +794,15 @@ class IntercomService:
                     raise IntercomExportError("Error: 'download_url' is missing in the export job response")
 
                 logging.info("Downloading and processing data...")
-                rows, oneoff_receipt_ids = self.download_export_results(download_url)
-                logging.info(f"Loaded {len(rows)} rows with NPS question columns, "
-                             f"{len(oneoff_receipt_ids)} receipts of the one-off surveys")
-                return rows, oneoff_receipt_ids
+                rows, receipts = self.download_export_results(download_url)
+                logging.info(f"Loaded {len(rows)} rows with NPS question columns, {len(receipts.oneoff)} "
+                             f"receipts of the one-off surveys, {sum(len(x) for x in receipts.surveys.values())} "
+                             f"NPS survey receipts, {len(receipts.branches)} branch receipts")
+                return rows, receipts
 
             if state == 'no_data':
                 logging.warning(f"Export job {job_id}: no data for {window_start} .. {window_end}")
-                return [], set()
+                return [], ReceiptIndex()
 
             if state in ('failed', 'canceled'):
                 raise IntercomExportError(f"Export job {job_id} {state}: {status_info.get('message', 'unspecified')}")
@@ -649,231 +815,69 @@ class IntercomService:
 
     def get_nps_data(self, start_date, end_date):
         """Rows of the Intercom content data export for the half-open range [start_date, end_date) and
-        the receipt ids of the one-off surveys: ``(rows, oneoff_receipt_ids)``.
+        the receipt index of the export: ``(rows, receipts)``.
 
         One export job covers at most 90 days, so a longer range is fetched window by window — one
         job at a time — and the parts are merged.
         """
-        rows, oneoff_receipt_ids = [], set()
+        rows, receipts = [], ReceiptIndex()
         windows = split_into_windows(start_date, end_date)
         for number, (window_start, window_end) in enumerate(windows, 1):
             logging.info(f"Export window {number}/{len(windows)}: {window_start} .. {window_end}")
-            part_rows, part_ids = self.export_window(window_start, window_end)
+            part_rows, part_receipts = self.export_window(window_start, window_end)
             rows.extend(part_rows)
-            oneoff_receipt_ids |= part_ids
-        return rows, oneoff_receipt_ids
-
-    def get_nps_chat_reviews(self, start_date, end_date):
-        """Fetches user replies to NPS follow-up chats for the given period.
-
-        The function scans all conversations updated since *start_date*, filters
-        those whose starter/admin message matches one of the language-specific
-        NPS follow-up chat templates and harvests user replies (conversation
-        parts authored by a contact of type "user").
-
-        Returns
-        -------
-        List[dict]
-            Each dict contains the same keys as survey rows expected by the
-            pipeline, plus ``category`` and ``source`` fields.
-        """
-        start_ts = date_to_unix(start_date)
-        end_ts = date_to_unix(end_date)
-
-        logging.info(f"Fetching conversations updated between {start_date} and {end_date} ...")
-
-        # Conversations search payload – filter by updated_at range to minimise pages.
-        base_search_url = f"{self.base_url}/conversations/search"
-
-        search_body = {
-            "query": {
-                "operator": "AND",
-                "value": [
-                    {
-                        "field": "updated_at",
-                        "operator": ">",
-                        "value": str(start_ts)
-                    },
-                    {
-                        "field": "updated_at",
-                        "operator": "<",
-                        "value": str(end_ts)
-                    }
-                ]
-            },
-            "pagination": {
-                "per_page": 150
-            }
-        }
-
-        all_results = []
-        has_more = True
-        while has_more:
-            response = self._make_request_with_retry('POST', base_search_url, headers=self.headers, json=search_body)
-            if response.status_code != 200:
-                logging.error(f"Failed to search conversations: {response.status_code} – {response.text[:200]}")
-                break
-
-            payload = response.json()
-            conversations = payload.get('conversations', [])
-            logging.info(f"Scanning {len(conversations)} conversations page ...")
-
-            for conv in conversations:
-                created_at = conv.get('created_at') or 0
-                # Skip conversations outside the requested bounds
-                if created_at < start_ts or created_at >= end_ts:
-                    continue
-
-                conv_id = conv.get('id')
-                if not conv_id:
-                    continue
-
-                # Retrieve full conversation details to access body & parts
-                detail_resp = self._make_request_with_retry('GET', f"{self.base_url}/conversations/{conv_id}", headers=self.headers)
-                if detail_resp.status_code != 200:
-                    logging.warning(f"Could not fetch conversation {conv_id}: {detail_resp.status_code}")
-                    continue
-                conv_detail = detail_resp.json()
-
-                # Extract the starter/admin message body (HTML) – resides under source.body
-                body_html = conv_detail.get('source', {}).get('body', '') or ''
-                body_plain = re.sub('<[^<]+?>', '', body_html)
-
-                matched_lang = None
-                matched_cat = None
-                for lang, cat_map in NPS_CHAT_PATTERNS.items():
-                    for cat, pattern in cat_map.items():
-                        try:
-                            if re.search(pattern, body_plain, re.IGNORECASE):
-                                matched_lang = lang
-                                matched_cat = cat
-                                break
-                        except re.error as e:
-                            logging.error(f"Invalid regex '{pattern}' – {e}")
-                    if matched_lang:
-                        break
-
-                # Skip if conversation is not an NPS follow-up chat
-                if not matched_lang or not matched_cat:
-                    continue
-
-                score_value = CHAT_CATEGORY_SCORE.get(matched_cat)
-                config = NPS_SURVEYS.get(matched_lang)
-                country_code = config['country_code'] if config else ''
-
-                # Collect user replies – both the initial inbound message (if any) and
-                # subsequent conversation parts authored by the user.
-                replies = []
-
-                # 1️⃣ Initial user reply (if any) resides in conversation_parts as
-                #     the first part authored by the user – we do not rely on
-                #     deprecated "conversation_message" field anymore.
-                parts_container = conv_detail.get('conversation_parts', {})
-                parts = parts_container.get('conversation_parts', []) if isinstance(parts_container, dict) else []
-                for part in parts:
-                    author = part.get('author', {})
-                    if author.get('type') == 'user':
-                        body = part.get('body', '')
-                        body_plain = re.sub('<[^<]+?>', '', body).strip()
-                        if body_plain:
-                            replies.append({
-                                'created_at': part.get('created_at'),
-                                'author': author,
-                                'text': body_plain,
-                            })
-
-                for rep in replies:
-                    created_dt = datetime.fromtimestamp(rep['created_at']) if rep['created_at'] else datetime.now()
-                    all_results.append({
-                        'user_uuid': str(rep['author'].get('id', '')),
-                        'user_name': str(rep['author'].get('name', '')),
-                        'user_email': str(rep['author'].get('email', '')),
-                        'country': country_code,
-                        'date': created_dt,
-                        'score': score_value,
-                        'review': rep['text'],
-                        'category': matched_cat,
-                        'source': 'chat',
-                    })
-
-            # Pagination – cursor based; "pages.next" returns the next cursor value.
-            next_cursor = payload.get('pages', {}).get('next')
-            if next_cursor:
-                search_body["pagination"] = {
-                    "per_page": 150,
-                    "starting_after": next_cursor
-                }
-                has_more = True
-            else:
-                has_more = False
-
-        logging.info(f"Collected {len(all_results)} chat reviews")
-        return all_results
+            receipts.merge(part_receipts)
+        return rows, receipts
 
 
 class FetchIntercomData(beam.DoFn):
-    """DoFn that fetches the Intercom export and emits survey answers grouped by country.
+    """DoFn that fetches the Intercom export and emits the survey answers grouped by country.
 
-    Only rows with an NPS score reach the output (survey_answers); rows of the other export files are
-    dropped when the archive is read, except for the receipt ids of the one-off surveys.
+    Main output: ``{'region': country, 'results': answers}`` — only rows with an NPS score
+    (survey_answers); rows of the other export files are dropped when the archive is read. Tagged
+    output ``reviews``: the free-form answers (follow-up chats and the texts of the one-off surveys)
+    when ``fetch_chat_reviews`` is on.
     """
 
-    def __init__(self, api_key, start_date, end_date):
+    def __init__(self, api_key, start_date, end_date, fetch_chat_reviews=True):
         self.api_key = api_key
         self.start_date = start_date
         self.end_date = end_date
+        self.fetch_chat_reviews = fetch_chat_reviews
 
     def process(self, _):
         intercom_service = IntercomService(self.api_key)
-        data, oneoff_receipt_ids = intercom_service.get_nps_data(self.start_date, self.end_date)
+        data, receipts = intercom_service.get_nps_data(self.start_date, self.end_date)
 
         if not data:
             logging.warning("The Intercom export has no rows with NPS question columns")
             return
 
-        logging.info(f"Loaded {len(data)} rows with NPS question columns, "
-                     f"{len(oneoff_receipt_ids)} receipts of the one-off surveys")
+        logging.info(f"Loaded {len(data)} rows with NPS question columns, {len(receipts.oneoff)} "
+                     f"receipts of the one-off surveys, {len(receipts.branches)} branch receipts")
 
-        for country_code, results in group_by_country(survey_answers(data, oneoff_receipt_ids)).items():
+        answers = survey_answers(data, receipts)
+        for problem in unnoticed_answers(data, answers, receipts):
+            logging.warning(
+                "NPS answers may be lost for %s (%s): survey receipts with an answer event %d, answers "
+                "counted %d, missing %d; columns with an NPS-like value outside the configured questions: %s",
+                problem['language'], problem['country'], problem['survey_receipts_answered'],
+                problem['answers_counted'], problem['answers_missing'], problem['suspicious_columns']
+            )
+
+        if self.fetch_chat_reviews:
+            for review in collect_reviews(intercom_service, data, receipts, answers):
+                yield beam.pvalue.TaggedOutput('reviews', review)
+
+        for country_code, results in group_by_country(answers).items():
             yield {
                 'region': country_code,
                 'results': results
             }
 
 
-class FetchNPSChatReviews(beam.DoFn):
-    """DoFn that fetches NPS follow-up chat replies and groups them by language."""
-
-    def __init__(self, api_key, start_date, end_date):
-        self.api_key = api_key
-        self.start_date = start_date
-        self.end_date = end_date
-
-    def process(self, _):
-        intercom_service = IntercomService(self.api_key)
-        data = intercom_service.get_nps_chat_reviews(self.start_date, self.end_date)
-
-        if not data:
-            logging.warning("No chat reviews retrieved from Intercom")
-            return
-
-        # Organise into language (by country) bucket to match FetchIntercomData output
-        bucket = {}
-        for row in data:
-            country = row.get('country', '')
-            if not country:
-                continue
-            bucket.setdefault(country, []).append(row)
-
-        for country_code, rows in bucket.items():
-            yield {
-                'region': country_code,
-                'results': rows
-            }
-
-
 class CalculateNPS(beam.DoFn):
-    """DoFn that calculates the NPS metric and formats reviews.
+    """DoFn that calculates the NPS metric: one Beam Row per period and country.
 
     The period is taken from the answer date (``received_at``). ``run_period`` keeps one period for
     the regular monthly job, ``months`` keeps the whole months of a date-range job; without either
@@ -895,31 +899,11 @@ class CalculateNPS(beam.DoFn):
 
         logging.info(f"Received {len(results)} results to process for region {region}")
 
-        nps_results = [
-            beam.Row(**row) for row in nps_rows(results, self.period_type, self.run_period, self.months)
-        ]
-        reviews = format_reviews(results)
-
+        nps_results = [beam.Row(**row) for row in nps_rows(results, self.period_type, self.run_period, self.months)]
         logging.info(f"Calculated NPS for {len(nps_results)} periods in region {region}")
-        logging.info(f"Found {len(reviews)} reviews in region {region}")
 
-        # Debug: show a preview of the first 10 reviews for easier troubleshooting
-        if reviews:
-            sample = reviews[:10]
-            # Convert Beam Row objects to plain dicts for better readability in logs
-            sample_pretty = [r._asdict() if hasattr(r, "_asdict") else dict(r) if isinstance(r, dict) else str(r) for r in sample]
-            logging.info(
-                "===== SAMPLE REVIEWS (first %d of %d) =====", len(sample_pretty), len(reviews)
-            )
-            for idx, review in enumerate(sample_pretty, 1):
-                logging.info("SAMPLE_REVIEW_%02d: %s", idx, json.dumps(review, ensure_ascii=False, default=str))
-
-        # Return NPS results and reviews
         for nps_result in nps_results:
-            yield ('nps', nps_result)
-        
-        for review in reviews:
-            yield ('review', review)
+            yield nps_result
 
 
 def write_to_sheets(reviews, spreadsheet_id, spreadsheet_name='NPS Data', credentials_path=None):
@@ -1071,17 +1055,19 @@ class WriteReviewsToSheets(beam.DoFn):
         self.spreadsheet_id = spreadsheet_id
         self.credentials_path = credentials_path
 
-    def process(self, _, reviews_as_list):
+    def process(self, _, review_records):
+        """``review_records`` is the list of the collected review records; only those with a text go to the sheet."""
+        reviews_as_list = format_reviews(review_records or [])
         if not reviews_as_list:
-            logging.warning("Empty reviews list – nothing to write")
+            logging.warning("No review with a text – nothing to write")
             return
-            
+
         try:
             logging.info(f"{len(reviews_as_list)} reviews were passed to the Google Sheets write function")
-            
+
             results = write_to_sheets(
-                reviews_as_list, 
-                self.spreadsheet_id, 
+                reviews_as_list,
+                self.spreadsheet_id,
                 credentials_path=self.credentials_path
             )
             
@@ -1122,6 +1108,398 @@ def period_selection(start_date, end_date, date_range, debug_mode, period_type='
     return period_key(datetime.strptime(start_date, "%Y-%m-%d"), period_type), None
 
 
+def shift_month(month, offset):
+    """'YYYY-MM' moved by ``offset`` months (negative = back)."""
+    year, number = (int(x) for x in month.split('-'))
+    index = year * 12 + number - 1 + offset
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def restate_period(period_offset, restate_months, today=None):
+    """Months and export range of a regular monthly job with restatement: (start_date, end_date, months).
+
+    The job reports the regular month and the ``restate_months`` months before it, so late answers
+    (given after the end of the month of their survey) get into the table with the next runs. The
+    export runs from the first day of the earliest of these months to today (UTC).
+    """
+    if restate_months < 1:
+        raise ValueError("restate_months must be at least 1")
+    today = today or date.today()
+    first_of_month = today.replace(day=1)
+    for _ in range(period_offset):
+        first_of_month = (first_of_month - timedelta(days=1)).replace(day=1)
+    last = first_of_month.strftime('%Y-%m')
+    months = [shift_month(last, -offset) for offset in range(restate_months, -1, -1)]
+    return months[0] + '-01', today.isoformat(), months
+
+
+def bq_table_ref(table):
+    """project:dataset.table of a pipeline parameter as a BigQuery SQL reference."""
+    project, rest = table.split(':', 1)
+    return '`' + '.'.join([project] + rest.split('.', 1)) + '`'
+
+
+def replace_months_script(table, months, rows):
+    """One transaction: delete the rows of ``months`` in the table, insert the given rows.
+
+    ``rows`` are NPS rows (month, country, total, promoters, neutral, detractors). The values are
+    validated and go into the statement as literals: a few rows, no parameters needed.
+    """
+    if not months or not all(re.fullmatch(r'\d{4}-\d{2}', month) for month in months):
+        raise ValueError(f"months must be YYYY-MM strings, got {months}")
+    values = []
+    for row in rows:
+        if not re.fullmatch(r'\d{4}-\d{2}', str(row['month'])) or row['month'] not in months:
+            raise ValueError(f"row month {row['month']!r} is outside {months}")
+        if not re.fullmatch(r'[A-Z]{2}', str(row['country'])):
+            raise ValueError(f"country must be two capital letters, got {row['country']!r}")
+        numbers = [int(row[name]) for name in ('total', 'promoters', 'neutral', 'detractors')]
+        values.append(f"('{row['month']}', '{row['country']}', {', '.join(str(n) for n in numbers)})")
+    reference = bq_table_ref(table)
+    month_list = ', '.join(f"'{month}'" for month in months)
+    columns = 'month, country, total, promoters, neutral, detractors'
+    return (
+        "BEGIN TRANSACTION;\n"
+        f"DELETE FROM {reference} WHERE month IN ({month_list});\n"
+        + (f"INSERT INTO {reference} ({columns}) VALUES\n" + ",\n".join(values) + ";\n" if values else "")
+        + "COMMIT;"
+    )
+
+
+def create_nps_table_script(table):
+    """CREATE TABLE IF NOT EXISTS for the NPS table with the pipeline schema."""
+    types = {'STRING': 'STRING', 'INTEGER': 'INT64'}
+    columns = ', '.join(f"{field['name']} {types[field['type']]}" for field in NPS_SCHEMA['fields'])
+    return f"CREATE TABLE IF NOT EXISTS {bq_table_ref(table)} ({columns})"
+
+
+def run_script(client, sql):
+    """Run a BigQuery script to the end; an error fails the pipeline."""
+    job = client.query(sql)
+    job.result()
+    return job
+
+
+class ReplaceMonths(beam.DoFn):
+    """DoFn that rewrites the rows of the given months in the target table in one transaction.
+
+    Receives the list of NPS rows of the run. The months are deleted and the rows inserted inside a
+    single transaction, so a rerun never leaves duplicates and a failure leaves the table as it was.
+    """
+
+    def __init__(self, target_table, months, client_factory=None):
+        self.target_table = target_table
+        self.months = list(months)
+        self.client_factory = client_factory
+
+    def client(self):
+        if self.client_factory:
+            return self.client_factory()
+        from google.cloud import bigquery  # imported here: the tests run without the library
+        return bigquery.Client()
+
+    def process(self, rows):
+        rows = rows or []
+        client = self.client()
+        run_script(client, create_nps_table_script(self.target_table))
+        run_script(client, replace_months_script(self.target_table, self.months, rows))
+        by_month = {}
+        for row in rows:
+            by_month[row['month']] = by_month.get(row['month'], 0) + 1
+        logging.info(f"Replaced months {self.months} in {self.target_table}: {len(rows)} rows written, "
+                     f"per month {by_month}")
+        yield {'months': self.months, 'rows_written': len(rows)}
+
+
+def html_to_text(markup):
+    """Text of an Intercom message body: block tags become line breaks, entities are unescaped."""
+    text = re.sub(r'<br\s*/?>', '\n', markup or '', flags=re.IGNORECASE)
+    text = re.sub(r'</(p|div|li)>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub('<[^<]+?>', '', text)
+    text = html.unescape(text)
+    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+    return text.strip()
+
+
+def utc_datetime(epoch_seconds):
+    """Naive UTC datetime of a Unix time; None for a missing or unparsable value."""
+    try:
+        return datetime.fromtimestamp(int(epoch_seconds), tz=timezone.utc).replace(tzinfo=None)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def conversation_replies(conversation):
+    """What the contact wrote in a conversation: (datetime, author, text) per comment authored by the user."""
+    replies = []
+    source = conversation.get('source') or {}
+    author = source.get('author') or {}
+    text = html_to_text(source.get('body'))
+    if author.get('type') == 'user' and text:
+        replies.append((utc_datetime(conversation.get('created_at')), author, text))
+    parts = (conversation.get('conversation_parts') or {}).get('conversation_parts') or []
+    for part in parts:
+        if part.get('part_type') != 'comment':
+            continue
+        author = part.get('author') or {}
+        text = html_to_text(part.get('body'))
+        if author.get('type') == 'user' and text:
+            replies.append((utc_datetime(part.get('created_at')), author, text))
+    return replies
+
+
+def starter_branch(conversation):
+    """(language, kind) read from the first message of the conversation, or (None, None)."""
+    text = html_to_text((conversation.get('source') or {}).get('body'))
+    for language, patterns in NPS_CHAT_PATTERNS.items():
+        for kind, pattern in patterns.items():
+            if re.search(pattern, text, re.IGNORECASE):
+                return language, kind
+    return None, None
+
+
+class SurveyLookup:
+    """The NPS survey receipts of an export indexed by (language, user), sorted by the time the survey was sent."""
+
+    def __init__(self, receipts):
+        self.by_user = {}
+        for language, surveys in receipts.surveys.items():
+            for receipt in surveys.values():
+                sent = parse_datetime(receipt['received_at'])
+                if sent is not None and receipt['user_id']:
+                    self.by_user.setdefault((language, receipt['user_id']), []).append((sent, receipt))
+        for entries in self.by_user.values():
+            entries.sort(key=lambda entry: entry[0])
+
+    def latest_before(self, language, user_id, moment):
+        """The latest survey of the user sent not later than ``moment``: in the language of the chat first,
+        without such a survey in any language."""
+        languages = ([language] if language else []) + [lang for lang in NPS_SURVEYS if lang != language]
+        for lang in languages:
+            found = None
+            for sent, receipt in self.by_user.get((lang, user_id), ()):
+                if sent > moment:
+                    break
+                found = receipt
+            if found:
+                return found
+        return None
+
+
+def survey_lookup(receipts):
+    """The SurveyLookup of a ReceiptIndex (built once and kept on the index)."""
+    lookup = getattr(receipts, '_survey_lookup', None)
+    if lookup is None:
+        lookup = receipts._survey_lookup = SurveyLookup(receipts)
+    return lookup
+
+
+def latest_survey_before(receipts, language, user_id, moment):
+    """The latest NPS survey receipt of the user sent not later than ``moment`` (a datetime)."""
+    return SurveyLookup(receipts).latest_before(language, user_id, moment)
+
+
+def review_records(conversation, branch, receipts, scores):
+    """Review records of the follow-up chat: one per comment written by the contact.
+
+    The score and the time of the survey are taken from the latest survey of the same user sent
+    before the reply — the branch follows the user's first-ever rating, not necessarily this
+    survey's answer, so the score is that survey's own one and may be missing (None).
+    """
+    starter_language, kind = starter_branch(conversation)
+    language = next((lang for lang in NPS_SURVEYS if lang == starter_language), None) or branch['language']
+    kind = kind or branch['kind']
+    user_id = branch['user_id'] or next((author.get('id') for _, author, _ in conversation_replies(conversation) if author.get('id')), None)
+    records = []
+    for answered_at, author, text in conversation_replies(conversation):
+        survey = survey_lookup(receipts).latest_before(language, user_id, answered_at) if answered_at else None
+        records.append({
+            'conversation_id': str(conversation.get('id') or branch['conversation_id']),
+            'receipt_id': branch['receipt_id'],
+            'user_uuid': str(author.get('id') or user_id or ''),
+            'user_external_id': (survey or branch).get('user_external_id') or None,
+            'user_name': str(author.get('name') or (survey or branch).get('name') or ''),
+            'user_email': str(author.get('email') or (survey or branch).get('email') or ''),
+            'country': NPS_SURVEYS[language]['country_code'],
+            'survey_received_at': parse_datetime(survey['received_at']) if survey else None,
+            'date': answered_at,
+            'score': scores.get(survey['receipt_id']) if survey else None,
+            'category': kind,
+            'review': text,
+            'source': 'survey_chat',
+        })
+    return records
+
+
+def survey_text_answers(data, receipts=None):
+    """Free-text answers written into the one-off NPS surveys themselves (they had a text question).
+
+    One record per survey receipt with a non-empty text; needs the receipt file to name the survey.
+    """
+    records, seen = [], set()
+    if not isinstance(receipts, ReceiptIndex) or not receipts.found:
+        return records
+    for lang, config in NPS_SURVEYS.items():
+        question = config.get('oneoff_text_question')
+        if not question or not data:
+            continue
+        columns = nps_question_columns(data[0], question)
+        for row in data:
+            receipt_id = (row.get('receipt_id') or '').strip()
+            text = next((html_to_text(str(row[c])) for c in columns if row.get(c) and str(row[c]).strip()), '')
+            if not text or not receipt_id or receipt_id in seen or receipt_id not in receipts.surveys[lang]:
+                continue
+            received_at = parse_datetime(row.get('received_at'))
+            if received_at is None:
+                continue
+            seen.add(receipt_id)
+            records.append({
+                'conversation_id': None,
+                'receipt_id': receipt_id,
+                'user_uuid': str(row.get('user_id') or ''),
+                'user_external_id': (row.get('user_external_id') or None),
+                'user_name': str(row.get('name') or ''),
+                'user_email': str(row.get('email') or ''),
+                'country': config['country_code'],
+                'survey_received_at': received_at,
+                'date': parse_datetime(row.get('completed_at')) or received_at,
+                'score': extract_score(row, config['oneoff_question']),
+                'category': None,
+                'review': text,
+                'source': 'survey_text',
+            })
+    return records
+
+
+def collect_reviews(service, data, receipts, answers, pause=0.3):
+    """All free-form answers of an export: chats of the follow-up branches and texts of the one-off surveys.
+
+    Every branch receipt the contact replied to has a conversation id; each of these conversations is
+    read once (``pause`` seconds between requests; a rate limit stops the pipeline).
+    """
+    scores = {answer['receipt_id']: answer['score'] for answer in answers if answer.get('receipt_id')}
+    branches = {}
+    for branch in receipts.branches:
+        if branch['replied'] and branch['conversation_id']:
+            branches.setdefault(branch['conversation_id'], branch)
+    records = []
+    for conversation_id, branch in branches.items():
+        conversation = service.get_conversation(conversation_id)
+        if pause:
+            time.sleep(pause)
+        if conversation:
+            records.extend(review_records(conversation, branch, receipts, scores))
+    logging.info(f"Follow-up chats: {len(branches)} conversations with a reply, {len(records)} texts")
+    records.extend(survey_text_answers(data, receipts))
+    return records
+
+
+REVIEW_SCHEMA = {
+    'fields': [
+        {'name': 'conversation_id', 'type': 'STRING'},
+        {'name': 'receipt_id', 'type': 'STRING'},
+        {'name': 'user_uuid', 'type': 'STRING'},
+        {'name': 'user_external_id', 'type': 'STRING'},
+        {'name': 'user_name', 'type': 'STRING'},
+        {'name': 'user_email', 'type': 'STRING'},
+        {'name': 'country', 'type': 'STRING'},
+        {'name': 'survey_received_at', 'type': 'TIMESTAMP'},
+        {'name': 'answered_at', 'type': 'TIMESTAMP'},
+        {'name': 'score', 'type': 'INTEGER'},
+        {'name': 'followup_kind', 'type': 'STRING'},
+        {'name': 'review', 'type': 'STRING'},
+        {'name': 'source', 'type': 'STRING'},
+    ]
+}
+
+SQL_TYPES = {'STRING': 'STRING', 'TIMESTAMP': 'TIMESTAMP', 'INTEGER': 'INT64'}
+
+
+def review_values(record):
+    """Values of a review record in the order of REVIEW_SCHEMA."""
+    return [record.get('conversation_id'), record.get('receipt_id'), record.get('user_uuid'),
+            record.get('user_external_id'), record.get('user_name'), record.get('user_email'), record.get('country'),
+            record.get('survey_received_at'), record.get('date'), record.get('score'), record.get('category'),
+            record.get('review'), record.get('source')]
+
+
+def sql_literal(value):
+    """BigQuery SQL literal of None, an int, a UTC datetime or a string."""
+    if value is None:
+        return 'NULL'
+    if isinstance(value, bool):
+        return 'TRUE' if value else 'FALSE'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        fraction = f".{value.microsecond:06d}" if value.microsecond else ''
+        return f"TIMESTAMP '{value.strftime('%Y-%m-%d %H:%M:%S')}{fraction}'"
+    if isinstance(value, str):
+        return "'" + value.replace('\\', '\\\\').replace("'", "''") + "'"
+    raise ValueError(f"unsupported literal {value!r}")
+
+
+def create_reviews_table_script(table):
+    """CREATE TABLE IF NOT EXISTS for the reviews table with the pipeline schema."""
+    columns = ', '.join(f"{field['name']} {SQL_TYPES[field['type']]}" for field in REVIEW_SCHEMA['fields'])
+    return f"CREATE TABLE IF NOT EXISTS {bq_table_ref(table)} ({columns})"
+
+
+def replace_reviews_script(table, records):
+    """One transaction: delete the reviews of the collected receipts, insert the collected ones.
+
+    A rerun of the same period replaces its rows instead of duplicating them; receipts outside the
+    run are not touched.
+    """
+    names = [field['name'] for field in REVIEW_SCHEMA['fields']]
+    receipts = sorted({str(record['receipt_id']) for record in records})
+    if not receipts or not all(re.fullmatch(r'\d+', receipt) for receipt in receipts):
+        raise ValueError("every review needs a numeric receipt_id")
+    values = []
+    for record in records:
+        values.append('(' + ', '.join(sql_literal(value) for value in review_values(record)) + ')')
+    reference = bq_table_ref(table)
+    return (
+        "BEGIN TRANSACTION;\n"
+        + f"DELETE FROM {reference} WHERE receipt_id IN ({', '.join(sql_literal(r) for r in receipts)});\n"
+        + f"INSERT INTO {reference} ({', '.join(names)}) VALUES\n" + ',\n'.join(values) + ";\n"
+        + "COMMIT;"
+    )
+
+
+class ReplaceReviews(beam.DoFn):
+    """DoFn that writes the collected reviews into the reviews table in one transaction.
+
+    Receives the list of review records of the run; the rows of the same receipts are replaced.
+    """
+
+    def __init__(self, target_table, client_factory=None):
+        self.target_table = target_table
+        self.client_factory = client_factory
+
+    def client(self):
+        if self.client_factory:
+            return self.client_factory()
+        from google.cloud import bigquery  # imported here: the tests run without the library
+        return bigquery.Client()
+
+    def process(self, records):
+        records = [record for record in (records or []) if str(record.get('review') or '').strip()]
+        if not records:
+            yield {'rows_written': 0}
+            return
+        client = self.client()
+        run_script(client, create_reviews_table_script(self.target_table))
+        run_script(client, replace_reviews_script(self.target_table, records))
+        by_source = {}
+        for record in records:
+            by_source[record['source']] = by_source.get(record['source'], 0) + 1
+        logging.info(f"Wrote {len(records)} reviews into {self.target_table}: {by_source}")
+        yield {'rows_written': len(records), 'by_source': by_source}
+
+
 def run(argv=None):
     """Entry point for the NPS Dataflow pipeline."""
 
@@ -1137,13 +1515,24 @@ def run(argv=None):
                         help='How many periods back to collect (1 = previous period)')
 
     parser.add_argument('--fetch_chat_reviews', default='true', choices=['true', 'false'],
-                        help="Search Intercom conversations for replies to NPS follow-up chats "
-                             "(they go to the review sheet); 'false' = surveys only")
+                        help="Read the NPS follow-up chats (one request per replied branch message) and the texts "
+                             "written into the one-off surveys; the texts go to the review sheet and to "
+                             "--reviews_table. 'false' = surveys only (rehearsals, backfills)")
+
+    parser.add_argument('--reviews_table', default='',
+                        help='BigQuery table for the free-form answers (project:dataset.table); '
+                             'empty = they are not written to BigQuery')
 
     parser.add_argument('--credentials_path', help='Path to service account credentials file for Google Sheets')
 
     parser.add_argument('--debug', type=str, default='false', choices=['true', 'false'],
                         help='Enable debug mode (aggregate every period of the export, no period filter)')
+
+    parser.add_argument('--restate_months', type=int, default=0,
+                        help='Regular monthly job only: also recompute this many months before the reported one '
+                             'and rewrite all of them in the target table in one transaction (0 = off: append the '
+                             'reported month only). Late answers given after the end of their month get in with '
+                             'the following runs.')
 
     parser.add_argument('--start_date',
                         help='Start date in format YYYY-MM-DD (UTC). With --end_date: date range mode, '
@@ -1160,6 +1549,9 @@ def run(argv=None):
     date_range = known_args.start_date is not None or known_args.end_date is not None
     if date_range and not (known_args.start_date and known_args.end_date):
         parser.error('--start_date and --end_date must be given together')
+    restate_months = known_args.restate_months
+    if restate_months and (date_range or debug_mode or known_args.period_type != 'monthly'):
+        parser.error('--restate_months applies to the regular monthly job: no date range, no debug mode')
 
     if date_range:
         start_date, end_date = known_args.start_date, known_args.end_date
@@ -1168,94 +1560,95 @@ def run(argv=None):
                 datetime.strptime(value, "%Y-%m-%d")
             except ValueError:
                 parser.error(f'Dates must be in YYYY-MM-DD format, got {value!r}')
+    elif restate_months:
+        start_date, end_date, months = restate_period(known_args.period_offset, restate_months)
     else:
         start_date, end_date = calculate_period_dates(
             known_args.period_type,
             known_args.period_offset
         )
 
-    run_period, months = period_selection(
-        start_date, end_date, date_range, debug_mode, known_args.period_type
-    )
+    if restate_months:
+        run_period = None
+    else:
+        run_period, months = period_selection(
+            start_date, end_date, date_range, debug_mode, known_args.period_type
+        )
 
     logging.info(
         f"Starting NPS pipeline: {'date range' if date_range else known_args.period_type + ' job'} "
         f"{start_date}..{end_date}, period {run_period or ('months ' + ', '.join(months) if months else 'debug mode')}"
+        + (f", restating {restate_months} previous months" if restate_months else "")
     )
 
     with beam.Pipeline(options=pipeline_options) as p:
         # Create a dummy input element to kick off the pipeline
         dummy_input = p | "Create Dummy Input" >> beam.Create([None])
 
-        # Fetch survey answers from the Intercom export ----------------------------
-        intercom_data = dummy_input | "Fetch Survey Data" >> beam.ParDo(
+        # Fetch the Intercom export: survey answers (main output) and free-form answers (tag "reviews")
+        fetched = dummy_input | "Fetch Survey Data" >> beam.ParDo(
             FetchIntercomData(
                 known_args.api_key,
                 start_date,
-                end_date
+                end_date,
+                fetch_chat_reviews
             )
-        )
+        ).with_outputs('reviews', main='answers')
+        intercom_data, reviews = fetched['answers'], fetched['reviews']
 
-        # Fetch NPS follow-up chat replies (optional) ------------------------------
-        sources = [intercom_data]
-        if fetch_chat_reviews:
-            sources.append(dummy_input | "Fetch Chat Reviews" >> beam.ParDo(
-                FetchNPSChatReviews(
-                    known_args.api_key,
-                    start_date,
-                    end_date
-                )
-            ))
-        else:
-            logging.info("Chat review search is off (fetch_chat_reviews=false)")
+        if not fetch_chat_reviews:
+            logging.info("Follow-up chats are not read (fetch_chat_reviews=false)")
 
-        # Combine survey and chat data for downstream processing
-        combined_data = sources | "Merge Survey & Chat" >> beam.Flatten()
-
-        # Calculate NPS (survey only) and format reviews (both) --------------------
-        nps_and_reviews = combined_data | "Calculate NPS" >> beam.ParDo(
+        # Calculate NPS from the survey answers
+        nps_for_bq = intercom_data | "Calculate NPS" >> beam.ParDo(
             CalculateNPS(
                 period_type=known_args.period_type,
                 run_period=run_period,
                 months=months
             )
-        )
+        ) | "Format NPS for BigQuery" >> beam.Map(lambda row: row._asdict())
 
-        # Split NPS aggregates and review rows
-        nps_data, reviews_data = nps_and_reviews | "Split NPS and Reviews" >> beam.Partition(
-            lambda elem, _: 0 if elem[0] == 'nps' else 1, 2
-        )
+        if restate_months:
+            # Restatement: all reported months are rewritten in one transaction (no duplicates on a rerun)
+            nps_rows = nps_for_bq | "Collect NPS rows" >> beam.combiners.ToList()
+            replace_result = nps_rows | "Reshuffle NPS rows" >> beam.Reshuffle() | "Replace months in BigQuery" >> beam.ParDo(
+                ReplaceMonths(known_args.target_table, months)
+            )
+            replace_result | "Log replace result" >> beam.Map(
+                lambda result: logging.info(f"BigQuery replace result: {result}")
+            )
+        else:
+            # Write NPS data to BigQuery
+            nps_for_bq | "Write NPS to BigQuery" >> WriteToBigQuery(
+                known_args.target_table,
+                schema=NPS_SCHEMA,
+                write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND,
+                create_disposition=beam.io.BigQueryDisposition.CREATE_IF_NEEDED
+            )
 
-        # Format NPS data for BigQuery
-        nps_for_bq = nps_data | "Format NPS for BigQuery" >> beam.Map(
-            lambda elem: elem[1]._asdict() if hasattr(elem[1], '_asdict') else elem[1]
-        )
-
-        # Write NPS data to BigQuery
-        nps_for_bq | "Write NPS to BigQuery" >> WriteToBigQuery(
-            known_args.target_table,
-            schema=NPS_SCHEMA,
-            write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND,
-            create_disposition=beam.io.BigQueryDisposition.CREATE_IF_NEEDED
-        )
+        if known_args.reviews_table:
+            # Free-form answers → reviews table; the rows of the same receipts are replaced in one transaction
+            review_records = reviews | "Collect review records" >> beam.combiners.ToList()
+            reviews_result = review_records | "Reshuffle review records" >> beam.Reshuffle() | "Replace reviews in BigQuery" >> beam.ParDo(
+                ReplaceReviews(known_args.reviews_table)
+            )
+            reviews_result | "Log reviews result" >> beam.Map(
+                lambda result: logging.info(f"Reviews table result: {result}")
+            )
 
         if not known_args.spreadsheet_id:
             logging.info("Google Sheets write is off (spreadsheet_id is empty)")
             return
 
-        # Format reviews for Google Sheets
-        reviews_for_sheets = reviews_data | "Format Reviews for Sheets" >> beam.Map(lambda x: x[1])
+        # Reviews with a text → Google Sheets
+        reviews_as_list = reviews | "Collect Reviews" >> beam.combiners.ToList()
 
-        # Collect all reviews into a single list
-        reviews_as_list = reviews_for_sheets | "Collect Reviews" >> beam.combiners.ToList()
-
-        # Write reviews to Google Sheets
         sheets_result = dummy_input | "Write Reviews to Sheets" >> beam.ParDo(
             WriteReviewsToSheets(
                 known_args.spreadsheet_id,
                 known_args.credentials_path
             ),
-            reviews_as_list=beam.pvalue.AsSingleton(reviews_as_list)
+            reviews_as_list=beam.pvalue.AsSingleton(reviews_as_list, default_value=[])
         )
 
         # Log the outcome
