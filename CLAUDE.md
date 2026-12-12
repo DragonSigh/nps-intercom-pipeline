@@ -151,7 +151,9 @@ NPS_SURVEYS = {
 - The texts of the one-off surveys come from the export itself (they need the receipt title, like the one-off scores)
 
 ### Google Sheets Integration
-- Skipped entirely when `--spreadsheet_id` is empty; the follow-up chats are not read when `--fetch_chat_reviews=false`; only reviews with a text go to the sheet
+- Skipped entirely when `--spreadsheet_id` is empty; the follow-up chats are not read when `--fetch_chat_reviews=false`; only reviews with a text go to the sheet, after the BigQuery tables, in the six-column layout of the existing sheet (`REVIEW_SHEET_COLUMNS`)
+- Credentials (`sheets_credentials`): a key file with `--credentials_path`; otherwise, on a worker, a short-lived token of the worker service account with the Sheets scope from the IAM Credentials API — the token of the VM carries only the VM scopes, which the Sheets API rejects (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`); the worker service account needs `roles/iam.serviceAccountTokenCreator` on itself
+- A failed sheet write raises and fails the job
 - Auto-creates "NPS Reviews" sheet if not exists
 - Appends to existing data (finds next empty row)
 - Batch writes (50 rows per batch) with progress logging

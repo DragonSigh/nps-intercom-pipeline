@@ -2,6 +2,9 @@
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+
+from google.oauth2 import service_account as sa_module
 
 import pytest
 
@@ -272,3 +275,153 @@ def test_reply_events_come_from_the_reply_file_and_mark_a_branch_replied():
     service = FakeService({'c1': conv})
     records = collect_reviews(service, [], receipts, [], pause=0)
     assert service.asked == ['c1'] and [r['review'] for r in records] == ['Отлично!']
+
+
+class FakeSheets:
+    """googleapiclient-like client: records the calls, answers from canned data."""
+
+    def __init__(self, existing_sheets=('NPS Reviews',), header=None, column_a=None):
+        self.calls = []
+        self.existing = list(existing_sheets)
+        self.canned = {'A1:F1': {'values': [header or list(nps_intercom.REVIEW_SHEET_COLUMNS)]},
+                        'A:A': {'values': column_a or [['user_uuid'], ['u1'], ['u2']]}}
+        self.rows = []
+
+    def spreadsheets(self):
+        return self
+
+    def get(self, **kw):
+        self.calls.append(('get', kw.get('range')))
+        if 'range' not in kw:
+            return SimpleNamespace(execute=lambda: {'sheets': [{'properties': {'title': t}} for t in self.existing]})
+        key = kw['range'].split('!')[1]
+        return SimpleNamespace(execute=lambda: self.canned[key])
+
+    def values(self):
+        return self
+
+    def batchUpdate(self, **kw):
+        self.calls.append(('batchUpdate', kw['body']['requests'][0]['addSheet']['properties']['gridProperties']))
+        self.existing.append('NPS Reviews')
+        return SimpleNamespace(execute=lambda: {})
+
+    def update(self, **kw):
+        self.calls.append(('update', kw['range'], kw['body']['values']))
+        self.rows.extend(kw['body']['values'])
+        return SimpleNamespace(execute=lambda: {'updatedRows': len(kw['body']['values'])})
+
+
+def record(review='Отлично!', **extra):
+    base = {'receipt_id': '11', 'conversation_id': 'c1', 'user_uuid': 'u1', 'user_external_id': None, 'user_name': 'Ann',
+            'user_email': 'a@example.com', 'country': 'RU', 'survey_received_at': None, 'date': datetime(2026, 11, 1, 10, 10),
+            'score': 9, 'category': 'promoter', 'review': review, 'source': 'survey_chat'}
+    base.update(extra)
+    return base
+
+
+def test_review_sheet_keeps_the_layout_of_the_existing_sheet(monkeypatch):
+    sheets = FakeSheets()
+    monkeypatch.setattr(nps_intercom, 'sheets_credentials', lambda credentials_path=None: object())
+    monkeypatch.setattr(nps_intercom, 'build', lambda *a, **k: sheets)
+    assert nps_intercom.REVIEW_SHEET_COLUMNS == ['user_uuid', 'country', 'date', 'quarter', 'score', 'review']
+    results = nps_intercom.write_to_sheets(nps_intercom.format_reviews([record("Всё 'хорошо'\nвторая строка")]), 'sheet-1')
+    # 2 data rows + header in column A -> the write starts at row 4; six columns in the order of the sheet
+    assert ('update', "NPS Reviews!A4", [['u1', 'RU', '2026-11-01', '2026 Q4', '9', "Всё 'хорошо'\nвторая строка"]]) in sheets.calls
+    assert results[0]['updatedRows'] == 1
+    assert not any(call[0] == 'batchUpdate' for call in sheets.calls)      # the existing sheet is not recreated
+
+
+def test_a_new_review_sheet_gets_six_columns_and_the_header(monkeypatch):
+    sheets = FakeSheets(existing_sheets=('NPS Scores',), column_a=[['user_uuid']])
+    monkeypatch.setattr(nps_intercom, 'sheets_credentials', lambda credentials_path=None: object())
+    monkeypatch.setattr(nps_intercom, 'build', lambda *a, **k: sheets)
+    nps_intercom.write_to_sheets(nps_intercom.format_reviews([record()]), 'sheet-1')
+    assert ('batchUpdate', {'rowCount': 2000, 'columnCount': 6}) in sheets.calls
+    assert ('update', 'NPS Reviews!A1', [['user_uuid', 'country', 'date', 'quarter', 'score', 'review']]) in sheets.calls
+    assert ('update', "NPS Reviews!A2", [['u1', 'RU', '2026-11-01', '2026 Q4', '9', 'Отлично!']]) in sheets.calls
+
+
+def test_a_failed_sheet_write_raises_instead_of_being_swallowed(monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError('HttpError 403: Request had insufficient authentication scopes.')
+    monkeypatch.setattr(nps_intercom, 'write_to_sheets', broken)
+    with pytest.raises(RuntimeError, match='insufficient authentication scopes'):
+        list(nps_intercom.WriteReviewsToSheets('sheet-1').process(None, reviews_as_list=[record()]))
+
+
+def test_sheets_credentials_on_a_worker_mint_a_scoped_token_through_the_iam_credentials_api(monkeypatch):
+    from google.auth import compute_engine
+    from google.oauth2 import service_account as sa_module
+
+    class WorkerCredentials(compute_engine.Credentials):
+        service_account_email = '986072438729-compute@developer.gserviceaccount.com'
+
+        def refresh(self, request):
+            self.token = 'worker-cloud-platform-token'
+
+    class FakeResponse:
+        status_code = 200
+        text = ''
+
+        def json(self):
+            return {'accessToken': 'minted-spreadsheets-token'}
+
+    calls = []
+    monkeypatch.setattr(nps_intercom.google.auth, 'default', lambda scopes=None: (WorkerCredentials(), 'healbe-1071'))
+    monkeypatch.setattr(nps_intercom.requests, 'post',
+                        lambda url, **kw: calls.append((url, kw)) or FakeResponse())
+    credentials = nps_intercom.sheets_credentials()
+    assert credentials.token == 'minted-spreadsheets-token'
+    url, kw = calls[0]
+    assert url == ('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'
+                   '986072438729-compute@developer.gserviceaccount.com:generateAccessToken')
+    assert kw['headers']['Authorization'] == 'Bearer worker-cloud-platform-token'
+    assert kw['json'] == {'scope': ['https://www.googleapis.com/auth/spreadsheets'], 'lifetime': '3600s'}
+
+
+def test_sheets_credentials_with_a_key_file_or_a_local_user(monkeypatch):
+    class KeyCredentials:
+        def __init__(self, path=None, scopes=None):
+            self.path, self.scopes = path, scopes
+
+        def with_scopes(self, scopes):
+            return KeyCredentials(self.path, scopes)
+
+        @classmethod
+        def from_service_account_file(cls, path, scopes=None):
+            return cls(path, scopes)
+
+    monkeypatch.setattr(nps_intercom.service_account, 'Credentials', KeyCredentials)
+    monkeypatch.setattr(nps_intercom.google.auth, 'default', lambda scopes=None: (KeyCredentials('adc-key'), 'p'))
+    assert nps_intercom.sheets_credentials().scopes == ['https://www.googleapis.com/auth/spreadsheets']   # ADC = a key
+    assert nps_intercom.sheets_credentials('/path/key.json').path == '/path/key.json'
+    asked = []
+
+    class UserCredentials:
+        def __init__(self, scopes):
+            asked.append(scopes)
+    monkeypatch.setattr(nps_intercom.google.auth, 'default', lambda scopes=None: (UserCredentials(scopes), 'p'))
+    nps_intercom.sheets_credentials()                                                                           # ADC = a user
+    assert asked == [None, ['https://www.googleapis.com/auth/spreadsheets']]
+
+
+def test_generate_access_token_failure_explains_the_missing_role(monkeypatch):
+    from google.auth import compute_engine
+
+    class WorkerCredentials(compute_engine.Credentials):
+        service_account_email = 'sa@project.iam.gserviceaccount.com'
+
+        def refresh(self, request):
+            self.token = 'worker-token'
+
+    class FakeResponse:
+        status_code = 403
+        text = "Permission 'iam.serviceAccounts.getAccessToken' denied on resource"
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(nps_intercom.google.auth, 'default', lambda scopes=None: (WorkerCredentials(), 'p'))
+    monkeypatch.setattr(nps_intercom.requests, 'post', lambda url, **kw: FakeResponse())
+    with pytest.raises(RuntimeError, match='getAccessToken'):
+        nps_intercom.sheets_credentials()
