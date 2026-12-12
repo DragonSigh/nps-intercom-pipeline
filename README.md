@@ -106,6 +106,8 @@ After the export is parsed, the pipeline compares the NPS survey receipts that h
 
 ### The review sheet and the worker's credentials
 
+The sheet is an optional second copy of the free-form answers; the primary one is the BigQuery table (`--reviews_table`). The simplest setup is to leave `--spreadsheet_id` empty: the job builds no sheet step at all and needs none of what follows below (`tests/test_run_graph.py` covers this).
+
 The Sheets API accepts only the `spreadsheets` (or Drive) OAuth scope. On a Dataflow worker the default credentials belong to the worker service account, but their token carries the scopes of the VM (`cloud-platform` and a few more) — asking `google.auth.default(scopes=[...])` for another scope changes nothing, and the Sheets API answers `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT`. So, without `--credentials_path`, the pipeline asks the IAM Credentials API for a short-lived token of the same service account with the Sheets scope (no key file). That needs the worker service account to hold `roles/iam.serviceAccountTokenCreator` on itself:
 
 ```bash
