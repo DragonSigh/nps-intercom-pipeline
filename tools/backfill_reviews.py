@@ -73,6 +73,33 @@ def table_row(record):
     return dict(zip(COLUMNS, (json_value(value) for value in nps_intercom.review_values(record))))
 
 
+def replied_branch_conversations(receipts):
+    """Branch conversations to read — the same choice as ``collect_reviews`` makes.
+
+    A reply is known from the receipt row (the reply fell into the window of the send) or from a reply
+    event in any export window. A branch with an event only would be missed by a ``first_reply``-only
+    choice: the first backfill read 1 232 of 1 278 replied conversations for that reason.
+    """
+    conversations = {}
+    for branch in receipts.branches:
+        if branch['conversation_id'] and (branch['replied'] or branch['receipt_id'] in receipts.reply_events):
+            conversations.setdefault(branch['conversation_id'], branch)
+    return conversations
+
+
+def ndjson_line(record):
+    """One table row as a JSON line for the BigQuery load.
+
+    The line keeps non-ASCII characters as they are (UTF-8). ``ensure_ascii=True`` would write an emoji
+    outside the BMP as a ``\\ud83d\\udc4d`` pair of escapes, and the BigQuery load keeps neither half:
+    each becomes U+FFFD, so the text loses the character (checked on a scratch table: the escaped pair
+    loads as two U+FFFD, the UTF-8 character loads as itself). BigQuery expects JSON data to be UTF-8 encoded.
+    U+2028 and U+2029 are valid inside a JSON string but read as line breaks by some readers, so they stay escaped.
+    """
+    line = json.dumps(table_row(record), ensure_ascii=False)
+    return line.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
+
+
 class CachedService:
     """IntercomService that keeps every conversation read in a JSON-lines file and never asks twice."""
 
@@ -181,7 +208,7 @@ def main(argv: list[str]) -> int:
 
     rows, receipts = read_exports(args.export)
     answers = survey_answers(rows, receipts)
-    branches = {b['conversation_id']: b for b in receipts.branches if b['replied'] and b['conversation_id']}
+    branches = replied_branch_conversations(receipts)
     print(f"exports: {len(rows)} answer rows, {len(receipts.branches)} branch receipts, {len(branches)} with a reply")
 
     api_key = ''
@@ -208,7 +235,7 @@ def main(argv: list[str]) -> int:
 
     with open(args.out, 'w', encoding="utf-8") as fh:
         for record in records:
-            fh.write(json.dumps(table_row(record), ensure_ascii=True) + "\n")
+            fh.write(ndjson_line(record) + "\n")
     print(f"written {len(records)} rows to {args.out}")
 
     if args.table:
