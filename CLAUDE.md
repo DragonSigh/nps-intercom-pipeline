@@ -83,7 +83,7 @@ Use a new image tag for every release (`IMAGE_TAG` in the Makefile), never overw
 
 ### Pipeline Structure (nps_intercom.py)
 - **`nps_question_columns`, `extract_score`**: pure functions that find the answer of a row in all versions of the NPS question
-- **`rows_from_csv`, `rows_from_archive`, `survey_answers`, `group_by_country`**: pure parsing of the export — only rows with an NPS score survive, deduplicated by `receipt_id`, dated by `received_at`
+- **`rows_from_csv`, `oneoff_receipt_ids`, `rows_from_archive`, `survey_answers`, `group_by_country`**: pure parsing of the export — only rows with an NPS score survive, deduplicated by `receipt_id`, dated by `received_at`; the receipt file supplies the receipt ids of the one-off surveys
 - **`split_into_windows`, `whole_months`, `period_selection`, `nps_rows`**: pure period logic — export windows of at most 90 days, whole months of a date range, aggregation
 - **`IntercomService`**: creates export jobs (one per window, one at a time), polls, downloads
 - **`FetchIntercomData`**: DoFn that fetches the export and emits answers grouped by country
@@ -108,7 +108,7 @@ NPS_SURVEYS = {
     # RU and JP configurations
 }
 ```
-`nps_question` is the text of the series' NPS question; only columns with this text (with or without a ` (2)` … suffix) are read. The one-off surveys of 2024–2025 used other texts and are not counted.
+`nps_question` is the text of the series' NPS question (June 2025 on); `oneoff_question` / `oneoff_title` describe the one-off surveys `NPS_ENG` / `NPS_RU` / `NPS_JP` (2024 – May 2025). Only columns with these texts (with or without a ` (2)` … suffix) are read. An answer to the one-off question counts only when the receipt file of the export has the receipt with `content_title` = `oneoff_title` — the definition of the reference numbers; other surveys with the same text (`NPS_EarlyBirds_JP`) stay out.
 
 ### Dependencies
 - **Apache Beam 2.66.0** with GCP extensions for Dataflow
@@ -120,7 +120,7 @@ NPS_SURVEYS = {
 
 ### Answer parsing
 - The export keeps one column per published version of the question, with identical headers and ` (2)`-style suffixes; the score is read from all of them (leading integer 0–10)
-- Files without NPS question columns are skipped by their header, so rows of other export files (`response`, `rating`, … columns) never count, in any mode
+- Files without NPS question columns are skipped by their header, so rows of other export files (`response`, `rating`, … columns) never count, in any mode; the receipt file is read only for the receipt ids of the one-off surveys
 - The month of an answer is the UTC month of `received_at`; a row without it is skipped, never dated "now"
 - Rows are deduplicated by `receipt_id` (overlapping windows)
 
@@ -153,3 +153,5 @@ NPS_SURVEYS = {
 - **cloudbuild.yaml**: Cloud Build with the kaniko builder (the regular docker builder fails on the Dataflow base image)
 - **setup.py**: Python package configuration for Dataflow workers
 - **tools/offline_check.py**: offline reconciliation of the pipeline logic with exports on disk
+- **tools/launch_template.py**: launch of the Flex Template through the Dataflow REST API (`validateOnly` first, key from an env file)
+- **tools/bq_backup_table.py**, **tools/bq_replace_rows.py**, **tools/bq_common.py**: backup of the BigQuery table and replacement of a month range in one transaction (checks, dry run, verification)
