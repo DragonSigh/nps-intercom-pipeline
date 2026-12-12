@@ -209,6 +209,7 @@ class ReceiptIndex:
               (the receipt has an answer event)
     branches: receipts of the follow-up branch messages of the series — the chats that carry the
               free-form answers: receipt_id, conversation_id, user, received_at, language, kind, replied
+    reply_events: receipt ids with a reply event in one of the export windows (reply_*.csv)
     """
 
     def __init__(self):
@@ -216,14 +217,16 @@ class ReceiptIndex:
         self.oneoff = set()
         self.surveys = {lang: {} for lang in NPS_SURVEYS}
         self.branches = []
+        self.reply_events = set()
 
     def merge(self, other):
-        """Add the receipts of another export window."""
+        """Add the receipts and the reply events of another export window."""
         self.found = self.found or other.found
         self.oneoff |= other.oneoff
         for lang, surveys in other.surveys.items():
             self.surveys[lang].update(surveys)
         self.branches.extend(other.branches)
+        self.reply_events |= other.reply_events
         return self
 
 
@@ -232,7 +235,7 @@ def receipt_index_from_csv(raw):
     reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
     fields = reader.fieldnames or []
     if not all(name in fields for name in ('receipt_id', 'content_title', 'series_title')):
-        return ReceiptIndex()
+        return reply_events_from_csv(raw)
     index = ReceiptIndex()
     index.found = True
     series_lang = {config['series_name']: lang for lang, config in NPS_SURVEYS.items()}
@@ -283,6 +286,26 @@ def receipt_index_from_csv(raw):
     return index
 
 
+def reply_events_from_csv(raw):
+    """Receipt ids with a reply event from a ``reply_*.csv`` of the export (``replied_at`` is set).
+
+    A receipt row is exported only in the window the message was sent in, and its ``first_reply``
+    is filled only when the reply fell into the same window; the reply event is exported in the
+    window it happened in. So a reply that comes after the end of the send window is seen only here.
+    Any other file gives an empty index.
+    """
+    reader = csv.DictReader(io.StringIO(raw.decode('utf-8', errors='replace')))
+    fields = reader.fieldnames or []
+    if 'receipt_id' not in fields or 'replied_at' not in fields:
+        return ReceiptIndex()
+    index = ReceiptIndex()
+    for row in reader:
+        receipt_id = (row.get('receipt_id') or '').strip()
+        if receipt_id and (row.get('replied_at') or '').strip():
+            index.reply_events.add(receipt_id)
+    return index
+
+
 def oneoff_receipt_ids(raw):
     """``receipt_id`` values of a receipt file of the export whose ``content_title`` is a one-off NPS survey."""
     return receipt_index_from_csv(raw).oneoff
@@ -293,7 +316,7 @@ def rows_from_archive(content):
 
     Returns ``(rows, receipts)``: the rows of the files that can hold NPS answers (the other files —
     events, long-format answers — are skipped by their header, so no row of another file is ever
-    counted, in any mode) and the ReceiptIndex built from the receipt file.
+    counted, in any mode) and the ReceiptIndex built from the receipt file and the reply events.
     """
     def read(raw):
         return rows_from_csv(raw), receipt_index_from_csv(raw)
@@ -1380,7 +1403,9 @@ def collect_reviews(service, data, receipts, answers, pause=0.3):
     scores = {answer['receipt_id']: answer['score'] for answer in answers if answer.get('receipt_id')}
     branches = {}
     for branch in receipts.branches:
-        if branch['replied'] and branch['conversation_id']:
+        # a reply is known from the receipt row (reply in the window of the send) or from a reply event
+        # in any window of the export
+        if branch['conversation_id'] and (branch['replied'] or branch['receipt_id'] in receipts.reply_events):
             branches.setdefault(branch['conversation_id'], branch)
     records = []
     for conversation_id, branch in branches.items():

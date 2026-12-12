@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import nps_intercom  # noqa: E402
 from nps_intercom import (  # noqa: E402
     NPS_SURVEYS, ReplaceReviews, collect_reviews, conversation_replies, create_reviews_table_script, html_to_text, in_review_sheet,
-    latest_survey_before, receipt_index_from_csv, replace_reviews_script, review_records, starter_branch,
+    latest_survey_before, receipt_index_from_csv, replace_reviews_script, review_records, reply_events_from_csv,
+    starter_branch,
     survey_text_answers, sql_literal, utc_datetime,
 )
 
@@ -257,3 +258,17 @@ def test_sheet_writer_is_called_the_way_the_graph_calls_it(monkeypatch):
     result = list(nps_intercom.WriteReviewsToSheets('sheet-1').process(None, reviews_as_list=[record]))
     assert result == [{'status': 'success', 'written_reviews': 1}] and written == [('sheet-1', 1)]
     assert list(nps_intercom.WriteReviewsToSheets('sheet-1').process(None, reviews_as_list=[])) == []
+
+
+def test_reply_events_come_from_the_reply_file_and_mark_a_branch_replied():
+    events = reply_events_from_csv(b"receipt_id,replied_at\n35271306425,2026-11-08T08:03:51.000Z\n,2026-11-08T08:03:51.000Z\n111,\n")
+    assert events.reply_events == {'35271306425'} and events.found is False
+    assert reply_events_from_csv(b'receipt_id,received_at\n1,x\n').reply_events == set()
+    # the branch was sent in one export window and answered in the next: first_reply is empty, the event is there
+    receipts = receipt_index_from_csv(receipts_csv(branch('b1', 'c1', replied=False), branch('b2', 'c2', replied=False)))
+    assert collect_reviews(FakeService({}), [], receipts, [], pause=0) == []
+    receipts.merge(reply_events_from_csv(b"receipt_id,replied_at\nb1,2026-11-08T08:03:51.000Z\n"))
+    conv = conversation('c1', STARTERS['promoter'], [part('comment', 'user', 'Отлично!', epoch('2026-11-01T10:10:00'))])
+    service = FakeService({'c1': conv})
+    records = collect_reviews(service, [], receipts, [], pause=0)
+    assert service.asked == ['c1'] and [r['review'] for r in records] == ['Отлично!']
